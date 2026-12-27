@@ -1,0 +1,24 @@
+# Keep local macOS reference bundle untouched across rollouts/rollbacks
+Kadroteka/Project/interface/assets/*
+Kadroteka/
+
+# Python / virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# KadroPipeline runtime state (never overwrite or wipe on code rollback)
+kadro_pipeline/data/
+kadro_pipeline/bin/
+kadro_pipeline/logs/
+kadro_pipeline/tmp/
+*.part
+*.enc
+.vault.key
+
+# OS junk
+.DS_Store
+Thumbs.db
