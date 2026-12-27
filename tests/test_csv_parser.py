@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 PIPELINE_ROOT = Path(__file__).resolve().parent.parent
-WORKSPACE_ROOT = PIPELINE_ROOT.parent
+PRESETS_CSV_DIR = PIPELINE_ROOT / "presets" / "csv"
 if str(PIPELINE_ROOT) not in sys.path:
     sys.path.insert(0, str(PIPELINE_ROOT))
 
@@ -15,8 +15,8 @@ from app.models import AppSettings
 
 
 def test_real_kinopub_csv():
-    path = WORKSPACE_ROOT / "2_Сериалы_kinopub.csv"
-    assert path.is_file(), f"Missing workspace CSV: {path}"
+    path = PRESETS_CSV_DIR / "2_Сериалы_kinopub.csv"
+    assert path.is_file(), f"Missing built-in CSV: {path}"
     preview, rows = parse_csv_file(path)
     assert preview.detected_schema == "kinopub"
     assert preview.delimiter == ";"
@@ -27,8 +27,8 @@ def test_real_kinopub_csv():
 
 
 def test_real_rutracker_csv_filters_mp3_album():
-    path = WORKSPACE_ROOT / "3_Общественное_достояние_США_rutracker_results_1.csv"
-    assert path.is_file(), f"Missing workspace CSV: {path}"
+    path = PRESETS_CSV_DIR / "3_Общественное_достояние_США_rutracker_results_1.csv"
+    assert path.is_file(), f"Missing built-in CSV: {path}"
     preview, rows = parse_csv_file(path)
     assert preview.detected_schema == "rutracker"
     assert preview.total_rows == 162
@@ -40,8 +40,8 @@ def test_real_rutracker_csv_filters_mp3_album():
 
 
 def test_real_kinogo_csv_ignores_kinopoisk_metadata_urls():
-    path = WORKSPACE_ROOT / "kinogo-results (1).csv"
-    assert path.is_file(), f"Missing workspace CSV: {path}"
+    path = PRESETS_CSV_DIR / "kinogo-results (1).csv"
+    assert path.is_file(), f"Missing built-in CSV: {path}"
     preview, rows = parse_csv_file(path)
     assert preview.detected_schema == "kinogo"
     assert preview.total_rows == 24613
