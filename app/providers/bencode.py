@@ -185,3 +185,43 @@ def inspect_torrent_files(torrent_bytes: bytes) -> dict[str, Any]:
         "is_dvd": bool(dvd_main_group) and not regular_videos,
         "is_series": is_series,
     }
+
+
+def is_torrent_bytes(data: bytes) -> bool:
+    """Return True if raw bytes are a valid bencoded .torrent dictionary with an info section."""
+    if not data or not data.startswith(b"d"):
+        return False
+    try:
+        parsed = bdecode(data)
+        return isinstance(parsed, dict) and isinstance(parsed.get(b"info"), dict)
+    except Exception:
+        return False
+
+
+def extract_torrent_metadata(data: bytes, filename: str = "") -> dict[str, str]:
+    """Extract RuTracker topic_id (from comment/publisher-url or filename) and torrent name."""
+    topic_id = ""
+    name = ""
+    try:
+        parsed = bdecode(data)
+        if isinstance(parsed, dict):
+            info = parsed.get(b"info")
+            if isinstance(info, dict):
+                name = _decode_str(info.get(b"name.utf-8") or info.get(b"name") or b"").strip()
+            for key in (b"comment.utf-8", b"comment", b"publisher-url"):
+                raw_val = parsed.get(key)
+                if isinstance(raw_val, bytes):
+                    txt = _decode_str(raw_val)
+                    m = re.search(r"viewtopic\.php\?t=(\d+)", txt, re.IGNORECASE)
+                    if m:
+                        topic_id = m.group(1)
+                        break
+    except Exception:
+        pass
+
+    if not topic_id and filename:
+        m = re.search(r"(?:^|[._\-t\[])(\d{4,10})(?=\.torrent$|[._\-\]]|$)", filename.lower())
+        if m:
+            topic_id = m.group(1)
+
+    return {"topic_id": topic_id, "name": name}
