@@ -159,6 +159,8 @@
           <span class="queue-summary" id="queueSummary">0 задач</span>
         </div>
         <div class="queue-controls">
+          <input type="file" id="torrentFilesInput" accept=".torrent" multiple hidden />
+          <button class="btn btn-secondary" id="uploadTorrentsBtn" type="button" title="Загрузить [rutracker.org].t*.torrent файлы напрямую">🧲 Загрузить .torrent</button>
           <input type="text" id="searchInput" class="search-input" placeholder="Поиск по ПУ или названию..." />
           <button class="btn btn-secondary" id="retryFailedBtn" type="button">↻ Повторить ошибки</button>
           <button class="btn btn-secondary" id="clearDoneBtn" type="button">Очистить готовые</button>

@@ -18,6 +18,7 @@ from app.config import (
     APP_ROOT,
     PRESETS_CSV_DIR,
     STATIC_DIR,
+    TORRENTS_DIR,
     USER_CSV_DIR,
     BinaryResolver,
     browse_directory,
@@ -542,6 +543,40 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
             "skipped": total_skipped,
             "counts": db.task_counts(),
         }
+
+    # Batch .torrent file upload (offline fallback when Cloudflare blocks dl.php)
+    @app.post("/api/torrents/upload")
+    async def api_torrents_upload(files: list[UploadFile] = File(...)):
+        import re as _re
+
+        TORRENTS_DIR.mkdir(parents=True, exist_ok=True)
+        saved: list[str] = []
+        matched_ids: set[str] = set()
+        for uf in files:
+            raw_name = Path(uf.filename or "").name
+            if not raw_name.lower().endswith(".torrent"):
+                continue
+            safe_name = _re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name)
+            data = await uf.read()
+            if not data or not data.startswith(b"d"):
+                continue
+            dest = (TORRENTS_DIR / safe_name).resolve()
+            if dest.parent != TORRENTS_DIR.resolve():
+                continue
+            dest.write_bytes(data)
+            saved.append(safe_name)
+            for m in _re.findall(r"(?:^|[._\-t])(\d{4,10})(?=[._\-]|$)", safe_name.lower()):
+                matched_ids.add(m)
+
+        requeued = 0
+        if matched_ids:
+            for t in db.list_tasks(stage="failed", limit=1000):
+                if (t.source_id and t.source_id in matched_ids) or (t.item_id in matched_ids):
+                    db.retry_task(t.id)
+                    requeued += 1
+
+        await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
+        return {"ok": True, "saved": saved, "requeued": requeued, "counts": db.task_counts()}
 
     # Tasks & Queue controls
     @app.get("/api/tasks")

@@ -153,6 +153,22 @@ async def _fetch_cdp_cookies(ws_url: str) -> list[dict[str, Any]]:
                 return list(result.get("cookies") or [])
 
 
+async def _fetch_cdp_user_agent(ws_url: str) -> str:
+    import websockets
+
+    try:
+        async with websockets.connect(ws_url, origin=None, max_size=4 * 1024 * 1024, open_timeout=5) as ws:
+            await ws.send(json.dumps({"id": 2, "method": "Browser.getVersion"}))
+            while True:
+                raw = await asyncio.wait_for(ws.recv(), timeout=5)
+                msg = json.loads(raw)
+                if msg.get("id") == 2:
+                    result = msg.get("result") or {}
+                    return str(result.get("userAgent") or "")
+    except Exception:
+        return ""
+
+
 class BrowserLoginManager:
     """Manages one interactive login helper browser window at a time."""
 
@@ -166,6 +182,7 @@ class BrowserLoginManager:
         self._login_url: str = ""
         self._browser_name: str = ""
         self._latest_cookies: list[dict[str, Any]] = []
+        self._user_agent: str = ""
         self._completed: bool = False
         self._captured_count: int = 0
         self._message: str = ""
@@ -229,6 +246,8 @@ class BrowserLoginManager:
             updates: dict[str, Any] = {"cookies_netscape": text}
             if login_url:
                 updates["login_url"] = login_url
+            if self._user_agent:
+                updates["user_agent"] = self._user_agent
             vault.update(provider, **updates)
         return count
 
@@ -279,6 +298,7 @@ class BrowserLoginManager:
 
         try:
             self._ws_url = await self._discover_ws_url(port)
+            self._user_agent = await _fetch_cdp_user_agent(self._ws_url)
         except Exception as exc:
             self._error = str(exc)
             self._terminate_proc()
