@@ -1,4 +1,4 @@
-"""FastAPI server, REST API, WebSocket live progress hub, and static SPA mount."""
+"""FastAPI server, REST API, WebSocket live progress hub, built-in + user CSV catalog, and static SPA."""
 from __future__ import annotations
 
 import asyncio
@@ -13,8 +13,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import (
+    APP_ROOT,
+    PRESETS_CSV_DIR,
     STATIC_DIR,
-    WORKSPACE_ROOT,
+    USER_CSV_DIR,
     BinaryResolver,
     browse_directory,
     get_disk_usage,
@@ -23,7 +25,7 @@ from app.config import (
 )
 from app.csv_parser import parse_csv_bytes, parse_csv_file
 from app.db import PipelineDB
-from app.media.installer import install_portable_ffmpeg
+from app.media.installer import install_all_components
 from app.models import (
     BrowserCookieImportRequest,
     CredentialSaveRequest,
@@ -66,7 +68,7 @@ def _git_version_info() -> dict[str, str]:
         try:
             proc = subprocess.run(
                 ["git", *args],
-                cwd=str(WORKSPACE_ROOT),
+                cwd=str(APP_ROOT),
                 capture_output=True,
                 text=True,
                 timeout=3,
@@ -81,12 +83,64 @@ def _git_version_info() -> dict[str, str]:
     return {"branch": branch or "unknown", "commit": sha or "unknown", "tag": tag or "dev"}
 
 
+def _safe_csv_path(filename: str, source: str = "") -> tuple[Path, str]:
+    """Resolve a CSV path safely inside PRESETS_CSV_DIR or USER_CSV_DIR."""
+    clean_name = Path(filename).name
+    if source == "builtin":
+        target = (PRESETS_CSV_DIR / clean_name).resolve()
+        if target.parent == PRESETS_CSV_DIR.resolve() and target.is_file():
+            return target, "builtin"
+    elif source == "user":
+        target = (USER_CSV_DIR / clean_name).resolve()
+        if target.parent == USER_CSV_DIR.resolve() and target.is_file():
+            return target, "user"
+    else:
+        for base, kind in ((USER_CSV_DIR, "user"), (PRESETS_CSV_DIR, "builtin")):
+            target = (base / clean_name).resolve()
+            if target.parent == base.resolve() and target.is_file():
+                return target, kind
+    raise HTTPException(status_code=404, detail=f"CSV файл не найден: {clean_name}")
+
+
+def _save_uploaded_csv(filename: str, raw: bytes) -> str:
+    USER_CSV_DIR.mkdir(parents=True, exist_ok=True)
+    stem = sanitize_filename(Path(filename).stem, max_len=100)
+    safe_name = f"{stem}.csv"
+    target = (USER_CSV_DIR / safe_name).resolve()
+    if target.parent != USER_CSV_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Некорректное имя файла")
+    target.write_bytes(raw)
+    return safe_name
+
+
+def _list_catalog() -> dict[str, list[dict[str, Any]]]:
+    builtin = []
+    if PRESETS_CSV_DIR.is_dir():
+        for p in sorted(PRESETS_CSV_DIR.glob("*.csv")):
+            try:
+                builtin.append(
+                    {"name": p.name, "size_kb": round(p.stat().st_size / 1024, 1), "source": "builtin", "deletable": False}
+                )
+            except OSError:
+                continue
+    user = []
+    if USER_CSV_DIR.is_dir():
+        for p in sorted(USER_CSV_DIR.glob("*.csv")):
+            try:
+                user.append(
+                    {"name": p.name, "size_kb": round(p.stat().st_size / 1024, 1), "source": "user", "deletable": True}
+                )
+            except OSError:
+                continue
+    return {"builtin": builtin, "user": user}
+
+
 def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None) -> FastAPI:
     ws_hub = WebSocketHub()
     db = PipelineDB(db_path=db_path)
     vault = CredentialVault(vault_dir=vault_dir)
     worker = PipelineWorker(db=db, vault=vault, broadcast_cb=ws_hub.broadcast)
-    ffmpeg_install_state: dict[str, Any] = {"busy": False, "percent": 0.0, "message": "", "error": ""}
+    install_state: dict[str, Any] = {"busy": False, "percent": 0.0, "message": "", "error": ""}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -94,12 +148,12 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
         await worker.pause()
         db.close()
 
-    app = FastAPI(title="KadroPipeline", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="KadroPipeline", version="2.0.0", lifespan=lifespan)
     app.state.db = db
     app.state.vault = vault
     app.state.worker = worker
 
-    # System & FFmpeg
+    # System & All-in-One Component Installer
     @app.get("/api/system/status")
     async def system_status():
         settings = db.get_settings()
@@ -114,33 +168,41 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
             "queue": worker.state_dict(),
             "vault_backend": vault.backend_name,
             "git_version": _git_version_info(),
-            "ffmpeg_install": ffmpeg_install_state,
+            "components_install": install_state,
+            "ffmpeg_install": install_state,
         }
 
-    @app.post("/api/system/install-ffmpeg")
-    async def api_install_ffmpeg():
-        if ffmpeg_install_state["busy"]:
+    async def _trigger_install_all() -> dict[str, Any]:
+        if install_state["busy"]:
             return {"ok": True, "already_running": True}
-        ffmpeg_install_state.update(busy=True, percent=1.0, message="Подготовка...", error="")
+        install_state.update(busy=True, percent=1.0, message="Подготовка к установке...", error="")
         loop = asyncio.get_running_loop()
 
         def _cb(msg: str, pct: float) -> None:
-            ffmpeg_install_state.update(message=msg, percent=round(pct, 1))
+            install_state.update(message=msg, percent=round(pct, 1))
             asyncio.run_coroutine_threadsafe(
-                ws_hub.broadcast({"type": "ffmpeg_install", "state": dict(ffmpeg_install_state)}),
+                ws_hub.broadcast({"type": "components_install", "state": dict(install_state)}),
                 loop,
             )
 
         async def _runner() -> None:
             try:
-                await asyncio.to_thread(install_portable_ffmpeg, _cb)
-                ffmpeg_install_state.update(busy=False, percent=100.0, message="FFmpeg установлен!", error="")
+                await asyncio.to_thread(install_all_components, _cb)
+                install_state.update(busy=False, percent=100.0, message="Все компоненты установлены!", error="")
             except Exception as exc:
-                ffmpeg_install_state.update(busy=False, error=str(exc), message=f"Ошибка: {exc}")
-            await ws_hub.broadcast({"type": "ffmpeg_install", "state": dict(ffmpeg_install_state)})
+                install_state.update(busy=False, error=str(exc), message=f"Ошибка: {exc}")
+            await ws_hub.broadcast({"type": "components_install", "state": dict(install_state)})
 
         asyncio.create_task(_runner())
         return {"ok": True}
+
+    @app.post("/api/system/install-all")
+    async def api_install_all():
+        return await _trigger_install_all()
+
+    @app.post("/api/system/install-ffmpeg")
+    async def api_install_ffmpeg():
+        return await _trigger_install_all()
 
     # Network / VPN
     @app.get("/api/network/vpn")
@@ -219,7 +281,10 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
             domain_hint = {"kinopub": "kino.watch", "rutracker": "rutracker.org", "kinogo": "kinogo1.biz"}.get(p, "")
             norm = normalize_cookie_input(req.cookies_raw, default_domain=domain_hint)
             if not norm:
-                raise HTTPException(status_code=400, detail="Не удалось распознать формат cookies (поддерживаются Netscape cookies.txt, JSON и строка Cookie:).")
+                raise HTTPException(
+                    status_code=400,
+                    detail="Не удалось распознать формат cookies (поддерживаются Netscape cookies.txt, JSON и строка Cookie:).",
+                )
             current["cookies_netscape"] = norm
         if req.extra:
             current.update(req.extra)
@@ -261,51 +326,73 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
         vault.delete(provider)
         return {"ok": True, "provider": vault.summary(provider)}
 
-    # CSV workspace files, preview, and import
+    # Built-in + User CSV Catalog API
+    @app.get("/api/csv/catalog")
+    async def api_csv_catalog():
+        return _list_catalog()
+
     @app.get("/api/csv/workspace-files")
     async def api_csv_workspace_files():
-        files = []
-        for p in sorted(WORKSPACE_ROOT.glob("*.csv")):
-            try:
-                files.append({"name": p.name, "size_kb": round(p.stat().st_size / 1024, 1)})
-            except OSError:
-                continue
-        return {"files": files}
+        cat = _list_catalog()
+        return {"files": cat["builtin"] + cat["user"]}
+
+    @app.delete("/api/csv/catalog/{filename}")
+    async def api_delete_user_csv(filename: str):
+        clean_name = Path(filename).name
+        if (PRESETS_CSV_DIR / clean_name).is_file() and not (USER_CSV_DIR / clean_name).is_file():
+            raise HTTPException(status_code=400, detail="Стартовый встроенный CSV нельзя удалить.")
+        target = (USER_CSV_DIR / clean_name).resolve()
+        if target.parent != USER_CSV_DIR.resolve() or not target.is_file():
+            raise HTTPException(status_code=404, detail="Пользовательский CSV не найден.")
+        target.unlink()
+        return {"ok": True, "catalog": _list_catalog()}
 
     @app.post("/api/csv/preview")
     async def api_csv_preview(
         file: Optional[UploadFile] = File(default=None),
+        catalog_file: Optional[str] = Form(default=None),
+        catalog_source: str = Form(default=""),
         workspace_file: Optional[str] = Form(default=None),
+        save_to_library: bool = Form(default=True),
     ):
         cfg = db.get_settings()
+        saved_name = ""
         if file is not None:
             raw = await file.read()
-            preview, _ = parse_csv_bytes(raw, filename=file.filename or "upload.csv", settings=cfg)
-            return preview.model_dump()
-        if workspace_file:
-            target = (WORKSPACE_ROOT / Path(workspace_file).name).resolve()
-            if not target.is_file() or target.parent != WORKSPACE_ROOT.resolve():
-                raise HTTPException(status_code=404, detail="CSV файл не найден")
+            fname = file.filename or "upload.csv"
+            if save_to_library:
+                saved_name = _save_uploaded_csv(fname, raw)
+            preview, _ = parse_csv_bytes(raw, filename=saved_name or fname, settings=cfg)
+            result = preview.model_dump()
+            if saved_name:
+                result["saved_to_library"] = saved_name
+            return result
+        target_name = catalog_file or workspace_file
+        if target_name:
+            target, _kind = _safe_csv_path(target_name, source=catalog_source)
             preview, _ = parse_csv_file(target, settings=cfg)
             return preview.model_dump()
-        raise HTTPException(status_code=400, detail="Передайте файл CSV или имя файла из рабочей папки")
+        raise HTTPException(status_code=400, detail="Передайте CSV файл или выберите его из каталога")
 
     @app.post("/api/csv/import")
     async def api_csv_import(
         file: Optional[UploadFile] = File(default=None),
+        catalog_file: Optional[str] = Form(default=None),
+        catalog_source: str = Form(default=""),
         workspace_file: Optional[str] = Form(default=None),
         include_needs_check: bool = Form(default=True),
         skip_already_completed: bool = Form(default=True),
+        save_to_library: bool = Form(default=True),
     ):
         cfg = db.get_settings()
         if file is not None:
             raw = await file.read()
             fname = file.filename or "upload.csv"
+            if save_to_library:
+                fname = _save_uploaded_csv(fname, raw)
             preview, rows = parse_csv_bytes(raw, filename=fname, settings=cfg)
-        elif workspace_file:
-            target = (WORKSPACE_ROOT / Path(workspace_file).name).resolve()
-            if not target.is_file() or target.parent != WORKSPACE_ROOT.resolve():
-                raise HTTPException(status_code=404, detail="CSV файл не найден")
+        elif catalog_file or workspace_file:
+            target, _kind = _safe_csv_path(catalog_file or workspace_file or "", source=catalog_source)
             fname = target.name
             preview, rows = parse_csv_file(target, settings=cfg)
         else:
@@ -326,6 +413,39 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
             "skipped": skipped,
             "counts": db.task_counts(),
             "preview_counts": preview.counts,
+            "catalog": _list_catalog(),
+        }
+
+    @app.post("/api/csv/import-all-presets")
+    async def api_csv_import_all_presets(
+        include_needs_check: bool = Form(default=True),
+        skip_already_completed: bool = Form(default=True),
+    ):
+        cfg = db.get_settings()
+        allowed = {"ready_verified"}
+        if include_needs_check:
+            allowed.add("ready_needs_check")
+        total_added = 0
+        total_skipped = 0
+        imported_files: list[str] = []
+        if PRESETS_CSV_DIR.is_dir():
+            for p in sorted(PRESETS_CSV_DIR.glob("*.csv")):
+                preview, rows = parse_csv_file(p, settings=cfg)
+                selected = [r for r in rows if r.classification in allowed]
+                batch_id = db.create_batch(p.name, preview.detected_schema, preview.total_rows, len(selected))
+                added, skipped = db.add_tasks_from_csv(
+                    selected, batch_id=batch_id, skip_already_completed=skip_already_completed
+                )
+                total_added += added
+                total_skipped += skipped
+                imported_files.append(p.name)
+        await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
+        return {
+            "ok": True,
+            "files": imported_files,
+            "added": total_added,
+            "skipped": total_skipped,
+            "counts": db.task_counts(),
         }
 
     # Tasks & Queue controls

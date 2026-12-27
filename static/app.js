@@ -66,25 +66,31 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-// System status & FFmpeg
+// System status & All-in-One Installer
 async function loadSystemStatus() {
   try {
     const data = await api("/api/system/status");
     const gv = data.git_version || {};
     $("gitBadge").textContent = `${gv.tag || "dev"} · ${gv.branch || "?"} (${gv.commit || "?"})`;
 
-    const ffOk = data.binaries && data.binaries.ffmpeg_ok;
-    $("ffmpegDot").className = "dot " + (ffOk ? "ok" : "err");
-    if (data.ffmpeg_install && data.ffmpeg_install.busy) {
-      $("ffmpegLabel").textContent = data.ffmpeg_install.message || "Установка FFmpeg...";
-      $("installFfmpegBtn").classList.add("hidden");
-    } else if (ffOk) {
-      const a2 = data.binaries.aria2c_ok ? " · aria2c ✓" : "";
-      $("ffmpegLabel").textContent = `FFmpeg ✓${a2}`;
-      $("installFfmpegBtn").classList.add("hidden");
+    const b = data.binaries || {};
+    const inst = data.components_install || data.ffmpeg_install || {};
+    const allOk = !!b.all_ready;
+    $("ffmpegDot").className = "dot " + (allOk ? "ok" : b.ffmpeg_ok ? "warn" : "err");
+
+    if (inst.busy) {
+      $("ffmpegLabel").textContent = inst.message || "Установка компонентов...";
+      $("installAllBtn").classList.add("hidden");
+    } else if (allOk) {
+      const torLabel = b.aria2c_ok ? "aria2c ✓" : "libtorrent ✓";
+      $("ffmpegLabel").textContent = `FFmpeg ✓ · ${torLabel}`;
+      $("installAllBtn").classList.add("hidden");
     } else {
-      $("ffmpegLabel").textContent = "FFmpeg не найден";
-      $("installFfmpegBtn").classList.remove("hidden");
+      const missing = [];
+      if (!b.ffmpeg_ok) missing.push("FFmpeg");
+      if (!b.torrent_ready) missing.push("Торренты");
+      $("ffmpegLabel").textContent = `Нужна установка: ${missing.join(" + ")}`;
+      $("installAllBtn").classList.remove("hidden");
     }
 
     renderDiskMeta("disk1", data.disks.disk1);
@@ -112,14 +118,14 @@ function renderDiskMeta(key, info) {
   el.textContent = `Свободно ${free} ГБ из ${total} ГБ (${exists})`;
 }
 
-async function installFfmpeg() {
+async function installAllComponents() {
   try {
-    $("installFfmpegBtn").disabled = true;
-    $("ffmpegLabel").textContent = "Запускаю загрузку FFmpeg...";
-    await api("/api/system/install-ffmpeg", { method: "POST" });
+    $("installAllBtn").disabled = true;
+    $("ffmpegLabel").textContent = "Запускаю установку компонентов...";
+    await api("/api/system/install-all", { method: "POST" });
   } catch (err) {
     showAlert(err.message);
-    $("installFfmpegBtn").disabled = false;
+    $("installAllBtn").disabled = false;
   }
 }
 
@@ -423,30 +429,78 @@ function openAuthModal(provider) {
   });
 }
 
-// CSV Workspace & Preview
-async function loadWorkspaceCsvs() {
-  const data = await api("/api/csv/workspace-files");
-  const files = data.files || [];
-  $("workspaceCsvList").innerHTML = files.length
-    ? files
-        .map(
-          (f) =>
-            `<button class="csv-chip" type="button" data-file="${escapeHtml(f.name)}"><span>📄 ${escapeHtml(f.name)}</span><span class="muted">${f.size_kb} КБ</span></button>`
-        )
-        .join("")
-    : `<div class="muted">В корне папки проекта CSV-файлы не найдены</div>`;
-  $("workspaceCsvList").querySelectorAll(".csv-chip").forEach((btn) => {
-    btn.addEventListener("click", () => previewCsv({ workspaceFile: btn.dataset.file }));
+// Built-in + User CSV Catalog & Preview
+function renderCatalogChips(containerId, items, isUser) {
+  const el = $(containerId);
+  if (!items.length) {
+    el.innerHTML = `<div class="muted" style="font-size:12px;">${isUser ? "Пока нет добавленных файлов — перетащите CSV слева." : "Нет стартовых CSV."}</div>`;
+    return;
+  }
+  el.innerHTML = items
+    .map(
+      (f) => `
+      <div class="csv-chip" style="padding:5px 8px;">
+        <button type="button" data-cat-file="${escapeHtml(f.name)}" data-cat-src="${escapeHtml(f.source)}"
+          style="background:none;border:0;color:var(--text);cursor:pointer;display:flex;justify-content:space-between;align-items:center;flex:1;text-align:left;padding:2px 4px;font-size:12px;">
+          <span>📄 ${escapeHtml(f.name)}</span>
+          <span class="muted" style="margin-left:8px;">${f.size_kb} КБ</span>
+        </button>
+        ${isUser ? `<button type="button" class="btn-mini" data-del-csv="${escapeHtml(f.name)}" title="Удалить из каталога" style="margin-left:6px;">✕</button>` : ""}
+      </div>`
+    )
+    .join("");
+  el.querySelectorAll("[data-cat-file]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      previewCsv({ catalogFile: btn.dataset.catFile, catalogSource: btn.dataset.catSrc })
+    );
   });
+  el.querySelectorAll("[data-del-csv]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await api(`/api/csv/catalog/${encodeURIComponent(btn.dataset.delCsv)}`, { method: "DELETE" });
+      await loadWorkspaceCsvs();
+    });
+  });
+}
+
+async function loadWorkspaceCsvs() {
+  const data = await api("/api/csv/catalog");
+  renderCatalogChips("builtinCsvList", data.builtin || [], false);
+  renderCatalogChips("userCsvList", data.user || [], true);
+}
+
+async function importAllPresets() {
+  try {
+    $("importAllPresetsBtn").disabled = true;
+    const fd = new FormData();
+    fd.append("include_needs_check", String($("chkIncludeNeedsCheck").checked));
+    fd.append("skip_already_completed", String($("chkSkipCompleted").checked));
+    const res = await api("/api/csv/import-all-presets", { method: "POST", body: fd });
+    showAlert(`Загружены все стартовые списки (${(res.files || []).length} шт.): добавлено ${res.added}, пропущено дублей ${res.skipped}.`);
+    await loadTasks();
+  } catch (err) {
+    showAlert(`Ошибка импорта стартовых CSV: ${err.message}`);
+  } finally {
+    $("importAllPresetsBtn").disabled = false;
+  }
 }
 
 async function previewCsv(source) {
   try {
     state.pendingCsv = source;
     const fd = new FormData();
-    if (source.file) fd.append("file", source.file);
-    if (source.workspaceFile) fd.append("workspace_file", source.workspaceFile);
+    if (source.file) {
+      fd.append("file", source.file);
+      fd.append("save_to_library", "true");
+    }
+    if (source.catalogFile) {
+      fd.append("catalog_file", source.catalogFile);
+      fd.append("catalog_source", source.catalogSource || "");
+    }
     const data = await api("/api/csv/preview", { method: "POST", body: fd });
+    if (data.saved_to_library) {
+      state.pendingCsv = { catalogFile: data.saved_to_library, catalogSource: "user" };
+      await loadWorkspaceCsvs();
+    }
     const c = data.counts || {};
     $("prevFileName").textContent = data.filename;
     $("prevSchemaTag").textContent = `схема: ${data.detected_schema} · ${data.encoding} · «${data.delimiter}»`;
@@ -475,13 +529,20 @@ async function importCsv() {
   try {
     $("importCsvBtn").disabled = true;
     const fd = new FormData();
-    if (state.pendingCsv.file) fd.append("file", state.pendingCsv.file);
-    if (state.pendingCsv.workspaceFile) fd.append("workspace_file", state.pendingCsv.workspaceFile);
+    if (state.pendingCsv.file) {
+      fd.append("file", state.pendingCsv.file);
+      fd.append("save_to_library", "true");
+    }
+    if (state.pendingCsv.catalogFile) {
+      fd.append("catalog_file", state.pendingCsv.catalogFile);
+      fd.append("catalog_source", state.pendingCsv.catalogSource || "");
+    }
     fd.append("include_needs_check", String($("chkIncludeNeedsCheck").checked));
     fd.append("skip_already_completed", String($("chkSkipCompleted").checked));
     const res = await api("/api/csv/import", { method: "POST", body: fd });
     $("csvPreviewBox").classList.add("hidden");
     showAlert(`Импорт «${res.filename}»: добавлено в очередь ${res.added}, пропущено дублей ${res.skipped}.`);
+    await loadWorkspaceCsvs();
     await loadTasks();
   } catch (err) {
     showAlert(`Ошибка импорта: ${err.message}`);
@@ -614,10 +675,10 @@ function connectWs() {
       } else if (msg.type === "vpn_alert") {
         showAlert(msg.reason || "VPN отключился — очередь остановлена.");
         loadVpnStatus();
-      } else if (msg.type === "ffmpeg_install") {
-        $("ffmpegLabel").textContent = msg.state.message || "FFmpeg...";
+      } else if (msg.type === "components_install" || msg.type === "ffmpeg_install") {
+        $("ffmpegLabel").textContent = msg.state.message || "Установка...";
         if (!msg.state.busy) {
-          $("installFfmpegBtn").disabled = false;
+          $("installAllBtn").disabled = false;
           loadSystemStatus();
         }
       }
@@ -634,7 +695,8 @@ function connectWs() {
 function bindEvents() {
   $("closeAlertBtn").addEventListener("click", hideAlert);
   $("refreshVpnBtn").addEventListener("click", loadVpnStatus);
-  $("installFfmpegBtn").addEventListener("click", installFfmpeg);
+  $("installAllBtn").addEventListener("click", installAllComponents);
+  $("importAllPresetsBtn").addEventListener("click", importAllPresets);
   $("saveSettingsBtn").addEventListener("click", saveSettings);
   $("rememberHomeIpBtn").addEventListener("click", rememberHomeIp);
 

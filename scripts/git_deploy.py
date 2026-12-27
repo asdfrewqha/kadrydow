@@ -80,8 +80,8 @@ def create_safety_tag(prefix: str) -> str:
 
 
 def run_tests() -> None:
-    print("Запуск тестов (pytest kadro_pipeline/tests -q)...")
-    proc = run([sys.executable, "-m", "pytest", "kadro_pipeline/tests", "-q"], check=False)
+    print("Запуск тестов (pytest tests -q)...")
+    proc = run([sys.executable, "-m", "pytest", "tests", "-q"], check=False)
     if proc.returncode != 0:
         print("ОШИБКА: Тесты не прошли — раскатка отменена.", file=sys.stderr)
         sys.exit(proc.returncode)
@@ -157,13 +157,13 @@ def cmd_pull(args: argparse.Namespace) -> None:
     target = args.branch
     print(f"Загрузка обновлений из origin/{target}...")
     run(["git", "fetch", "origin", "--tags"])
-    old_req = git_out("show", "HEAD:kadro_pipeline/requirements.txt", check=False)
+    old_req = git_out("show", "HEAD:requirements.txt", check=False)
     run(["git", "checkout", target])
     run(["git", "merge", "--ff-only", f"origin/{target}"])
-    new_req = (ROOT / "kadro_pipeline" / "requirements.txt").read_text(encoding="utf-8", errors="replace")
+    new_req = (ROOT / "requirements.txt").read_text(encoding="utf-8", errors="replace")
     if old_req.strip() != new_req.strip():
         print("Обнаружены изменения в requirements.txt — обновляю зависимости...")
-        run([sys.executable, "-m", "pip", "install", "-r", str(ROOT / "kadro_pipeline" / "requirements.txt")])
+        run([sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")])
     print(f"Обновление завершено. Текущая версия: {git_out('rev-parse', '--short', 'HEAD')}")
 
 
@@ -190,8 +190,10 @@ def cmd_rollback(args: argparse.Namespace) -> None:
     if args.revert_main:
         print(f"Выполняю безопасный откат ветки main к состоянию {target} (новым коммитом)...")
         run(["git", "checkout", "main"])
-        # Restore exact file tree of target commit/tag without rewriting history
-        run(["git", "rm", "-rf", "--ignore-unmatch", "kadro_pipeline", ".github", "scripts"])
+        # Restore exact tracked file tree of target commit/tag without rewriting history
+        # (untracked data/, bin/, .venv/, logs/, tmp/ remain untouched!)
+        tracked_roots = ["app", "static", "tests", "presets", ".github", "scripts", "kadro_pipeline"]
+        run(["git", "rm", "-rf", "--ignore-unmatch", *tracked_roots])
         run(["git", "checkout", target, "--", "."])
         run(["git", "add", "-A"])
         run(["git", "commit", "-m", f"Rollback main to {target}"])

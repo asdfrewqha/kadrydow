@@ -19,8 +19,8 @@
     <div class="header-pills">
       <div class="pill" id="ffmpegPill">
         <span class="dot" id="ffmpegDot"></span>
-        <span id="ffmpegLabel">FFmpeg...</span>
-        <button class="btn-mini hidden" id="installFfmpegBtn" type="button">Скачать</button>
+        <span id="ffmpegLabel">Компоненты...</span>
+        <button class="btn-mini hidden" id="installAllBtn" type="button">⬇ Установить</button>
       </div>
 
       <div class="pill" id="vpnPill">
@@ -124,8 +124,13 @@
         </div>
 
         <div class="workspace-csvs">
-          <div class="mini-head">Файлы CSV в папке проекта (1 клик):</div>
-          <div id="workspaceCsvList" class="csv-chips"></div>
+          <div class="mini-head" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <span>Вшитые стартовые списки:</span>
+            <button class="btn-mini" id="importAllPresetsBtn" type="button">⚡ Добавить все в очередь</button>
+          </div>
+          <div id="builtinCsvList" class="csv-chips"></div>
+          <div class="mini-head" style="margin-top:12px;">Добавленные вами списки (сохраняются):</div>
+          <div id="userCsvList" class="csv-chips"></div>
         </div>
       </div>
 

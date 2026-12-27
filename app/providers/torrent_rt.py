@@ -1,4 +1,4 @@
-"""RuTracker torrent provider (cookies/login -> .torrent video check -> aria2c + DVD VOB concat)."""
+"""RuTracker torrent provider (cookies/login -> .torrent video check -> aria2c OR native libtorrent + DVD VOB concat)."""
 from __future__ import annotations
 
 import re
@@ -6,11 +6,13 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
 import httpx
 
+from app.config import has_libtorrent
 from app.models import TaskRecord
 from app.providers.base import (
     DownloadProvider,
@@ -41,8 +43,7 @@ class RuTrackerProvider(DownloadProvider):
 
     def _get_session_cookies(self) -> dict[str, str]:
         creds = self.vault.get("rutracker")
-        cookies = cookies_netscape_to_dict(creds.get("cookies_netscape") or "")
-        return cookies
+        return cookies_netscape_to_dict(creds.get("cookies_netscape") or "")
 
     async def _login_if_needed(self) -> dict[str, str]:
         cookies = self._get_session_cookies()
@@ -64,7 +65,7 @@ class RuTrackerProvider(DownloadProvider):
                     "login_password": password,
                     "login": "Вход",
                 },
-                headers={"User-Agent": "Mozilla/5.0 KadroPipeline/1.0"},
+                headers={"User-Agent": "Mozilla/5.0 KadroPipeline/2.0"},
             )
             if "captcha" in resp.text.lower() or "cap_sid" in resp.text.lower():
                 raise ProviderAuthError(
@@ -85,7 +86,7 @@ class RuTrackerProvider(DownloadProvider):
         async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, trust_env=True, cookies=cookies) as client:
             resp = await client.get(
                 dl_url,
-                headers={"Referer": f"{base}/forum/viewtopic.php?t={topic_id}", "User-Agent": "Mozilla/5.0 KadroPipeline/1.0"},
+                headers={"Referer": f"{base}/forum/viewtopic.php?t={topic_id}", "User-Agent": "Mozilla/5.0 KadroPipeline/2.0"},
             )
             if resp.status_code in (401, 403):
                 raise ProviderAuthError("Сессия RuTracker истекла. Обновите Cookies в настройках.")
@@ -136,7 +137,6 @@ class RuTrackerProvider(DownloadProvider):
                 )
             return items
 
-        # Single movie: pick largest regular video file (with audio inside)
         regular = info["regular_videos"]
         target = max(regular, key=lambda x: x.size) if regular else info["video_files"][0]
         return [
@@ -179,6 +179,116 @@ class RuTrackerProvider(DownloadProvider):
         temp_out.replace(out_mkv)
         return out_mkv
 
+    def _download_with_aria2c(
+        self,
+        aria2c: Path,
+        torrent_file: Path,
+        dl_dir: Path,
+        file_indices: list[int],
+        progress_cb: ProgressCb,
+        cancel_event: Optional[threading.Event],
+    ) -> None:
+        cmd = [
+            str(aria2c),
+            "--seed-time=0",
+            "--file-allocation=none",
+            "--summary-interval=2",
+            "--allow-overwrite=true",
+            "--auto-file-renaming=false",
+            f"--dir={dl_dir}",
+        ]
+        if file_indices:
+            cmd.append("--select-file=" + ",".join(str(i) for i in file_indices))
+        cmd.append(str(torrent_file))
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=self.resolver.subprocess_env(),
+        )
+        last_lines: list[str] = []
+        try:
+            if proc.stdout:
+                for raw in proc.stdout:
+                    if cancel_event and cancel_event.is_set():
+                        proc.terminate()
+                        proc.wait(timeout=10)
+                        raise InterruptedError("Загрузка торрента остановлена пользователем")
+                    ln = raw.strip()
+                    if ln:
+                        last_lines.append(ln)
+                        if len(last_lines) > 30:
+                            last_lines.pop(0)
+                    mpct = ARIA_PCT_RE.search(ln)
+                    mspd = ARIA_SPD_RE.search(ln)
+                    if mpct and progress_cb:
+                        pct = float(mpct.group(1))
+                        spd = f" · {mspd.group(1)}/с" if mspd else ""
+                        progress_cb(min(98.0, pct), f"Торрент (aria2c): {pct:.0f}%{spd}")
+            rc = proc.wait()
+        except BaseException:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            raise
+
+        if rc != 0:
+            raise ProviderError(f"aria2c завершился с кодом {rc}: {' | '.join(last_lines[-3:])}")
+
+    def _download_with_libtorrent(
+        self,
+        torrent_bytes: bytes,
+        dl_dir: Path,
+        file_indices: list[int],
+        progress_cb: ProgressCb,
+        cancel_event: Optional[threading.Event],
+    ) -> None:
+        import libtorrent as lt  # type: ignore
+
+        ses = lt.session()
+        ses.apply_settings({"enable_dht": True, "enable_lsd": True, "enable_upnp": True, "enable_natpmp": True})
+        ti = lt.torrent_info(lt.bdecode(torrent_bytes))
+        params = {
+            "ti": ti,
+            "save_path": str(dl_dir),
+            "storage_mode": lt.storage_mode_t.storage_mode_sparse,
+        }
+        handle = ses.add_torrent(params)
+        # Apply per-file priorities (1-based indices -> 0-based)
+        num_files = ti.num_files()
+        if file_indices:
+            wanted_zero = {i - 1 for i in file_indices if 1 <= i <= num_files}
+            priorities = [4 if idx in wanted_zero else 0 for idx in range(num_files)]
+            handle.prioritize_files(priorities)
+
+        deadline = time.monotonic() + float(self.settings.download_timeout_seconds or 3600)
+        try:
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Загрузка торрента остановлена пользователем")
+                if time.monotonic() > deadline:
+                    raise ProviderError("Превышен таймаут скачивания торрента (libtorrent)")
+                st = handle.status()
+                pct = float(st.progress) * 100.0
+                spd_mb = float(st.download_rate) / (1024 * 1024)
+                if progress_cb:
+                    progress_cb(min(98.0, pct), f"Торрент (libtorrent): {pct:.0f}% · {spd_mb:.1f} МБ/с (пиров: {st.num_peers})")
+                if st.is_seeding or st.progress >= 1.0 or (st.total_wanted > 0 and st.total_wanted_done >= st.total_wanted):
+                    break
+                time.sleep(1.0)
+        finally:
+            try:
+                ses.remove_torrent(handle)
+            except Exception:
+                pass
+
     def download_item(
         self,
         item: ResolvedMediaItem,
@@ -187,9 +297,10 @@ class RuTrackerProvider(DownloadProvider):
         cancel_event: Optional[threading.Event] = None,
     ) -> Path:
         aria2c = self.resolver.aria2c
-        if not aria2c:
+        use_lt = not aria2c and has_libtorrent()
+        if not aria2c and not use_lt:
             raise ProviderError(
-                "Для скачивания торрентов RuTracker нужен aria2c. Установите aria2 (macOS: brew install aria2, Windows: winget install aria2.aria2, Linux: apt install aria2).",
+                "Торрент-движок не установлен. Нажмите «Установить компоненты» в шапке Web GUI или запустите установщик.",
                 retryable=False,
             )
         if not item.torrent_bytes:
@@ -198,64 +309,19 @@ class RuTrackerProvider(DownloadProvider):
         dest_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="kadro_rt_", dir=str(dest_dir)) as work_tmp:
             work_path = Path(work_tmp)
-            torrent_file = work_path / "source.torrent"
-            torrent_file.write_bytes(item.torrent_bytes)
             dl_dir = work_path / "dl"
             dl_dir.mkdir()
 
-            cmd = [
-                str(aria2c),
-                "--seed-time=0",
-                "--file-allocation=none",
-                "--summary-interval=2",
-                "--allow-overwrite=true",
-                "--auto-file-renaming=false",
-                f"--dir={dl_dir}",
-            ]
-            if item.torrent_file_indices:
-                cmd.append("--select-file=" + ",".join(str(i) for i in item.torrent_file_indices))
-            cmd.append(str(torrent_file))
-
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=self.resolver.subprocess_env(),
-            )
-            last_lines: list[str] = []
-            try:
-                if proc.stdout:
-                    for raw in proc.stdout:
-                        if cancel_event and cancel_event.is_set():
-                            proc.terminate()
-                            proc.wait(timeout=10)
-                            raise InterruptedError("Загрузка торрента остановлена пользователем")
-                        ln = raw.strip()
-                        if ln:
-                            last_lines.append(ln)
-                            if len(last_lines) > 30:
-                                last_lines.pop(0)
-                        mpct = ARIA_PCT_RE.search(ln)
-                        mspd = ARIA_SPD_RE.search(ln)
-                        if mpct and progress_cb:
-                            pct = float(mpct.group(1))
-                            spd = f" · {mspd.group(1)}/с" if mspd else ""
-                            progress_cb(min(98.0, pct), f"Торрент: {pct:.0f}%{spd}")
-                rc = proc.wait()
-            except BaseException:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                raise
-
-            if rc != 0:
-                raise ProviderError(f"aria2c завершился с кодом {rc}: {' | '.join(last_lines[-3:])}")
+            if aria2c:
+                torrent_file = work_path / "source.torrent"
+                torrent_file.write_bytes(item.torrent_bytes)
+                self._download_with_aria2c(
+                    aria2c, torrent_file, dl_dir, item.torrent_file_indices, progress_cb, cancel_event
+                )
+            else:
+                self._download_with_libtorrent(
+                    item.torrent_bytes, dl_dir, item.torrent_file_indices, progress_cb, cancel_event
+                )
 
             files = [p for p in dl_dir.rglob("*") if p.is_file() and p.suffix.lower() not in (".aria2",)]
             if not files:
