@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KadroPipeline — Автоматический конвейер фильмов</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">KP</div>
+      <div>
+        <div class="brand-title">KadroPipeline</div>
+        <div class="brand-sub" id="gitBadge">Версия: проверка...</div>
+      </div>
+    </div>
+
+    <div class="header-pills">
+      <div class="pill" id="ffmpegPill">
+        <span class="dot" id="ffmpegDot"></span>
+        <span id="ffmpegLabel">FFmpeg...</span>
+        <button class="btn-mini hidden" id="installFfmpegBtn" type="button">Скачать</button>
+      </div>
+
+      <div class="pill" id="vpnPill">
+        <span class="dot" id="vpnDot"></span>
+        <span id="vpnLabel">IP / VPN...</span>
+        <button class="btn-mini" id="refreshVpnBtn" type="button" title="Обновить внешний IP">↻</button>
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <button class="btn btn-primary" id="startQueueBtn" type="button">▶ Запустить очередь</button>
+      <button class="btn btn-warning hidden" id="pauseQueueBtn" type="button">⏸ Пауза</button>
+    </div>
+  </header>
+
+  <div class="alert-banner hidden" id="globalAlert">
+    <span id="globalAlertText"></span>
+    <button class="btn-mini" id="closeAlertBtn" type="button">✕</button>
+  </div>
+
+  <main class="container">
+    <!-- Quick Setup Wizard Tabs -->
+    <section class="step-grid">
+      <!-- Step 1: 3 Disks -->
+      <article class="card">
+        <div class="card-head">
+          <span class="step-num">1</span>
+          <h2>Три диска и правила обработки</h2>
+        </div>
+
+        <div class="disk-row">
+          <label>Диск 1 — Исходники (удаляется после обработки)</label>
+          <div class="input-group">
+            <input type="text" id="disk1Input" placeholder="Выберите папку / том..." />
+            <button class="btn btn-secondary" type="button" data-pick="disk1">Обзор...</button>
+          </div>
+          <div class="disk-meta" id="disk1Meta"></div>
+        </div>
+
+        <div class="disk-row">
+          <label>Диск 2 — Сжатие 480p · 8fps · H.264 · AAC 48kHz Mono</label>
+          <div class="input-group">
+            <input type="text" id="disk2Input" placeholder="Выберите папку / том..." />
+            <button class="btn btn-secondary" type="button" data-pick="disk2">Обзор...</button>
+          </div>
+          <div class="disk-meta" id="disk2Meta"></div>
+        </div>
+
+        <div class="disk-row">
+          <label>Диск 3 — Стиллы (структура Кадротеки)</label>
+          <div class="input-group">
+            <input type="text" id="disk3Input" placeholder="Выберите папку / том..." />
+            <button class="btn btn-secondary" type="button" data-pick="disk3">Обзор...</button>
+          </div>
+          <div class="disk-meta" id="disk3Meta"></div>
+        </div>
+
+        <div class="toggles">
+          <label class="toggle"><input type="checkbox" id="chkDeleteSource" /> Удалять исходник с Диска 1 сразу после обработки</label>
+          <label class="toggle"><input type="checkbox" id="chkTonemapHdr" /> HDR → SDR (автоматически для совместимости)</label>
+          <label class="toggle"><input type="checkbox" id="chkOverwrite" /> Перезаписывать уже готовые файлы (откл. дедуп)</label>
+          <label class="toggle"><input type="checkbox" id="chkVpnGuard" /> Стоп-кран очереди без активного VPN</label>
+        </div>
+
+        <div class="card-footer">
+          <button class="btn btn-secondary" id="rememberHomeIpBtn" type="button">Запомнить IP без VPN</button>
+          <button class="btn btn-primary" id="saveSettingsBtn" type="button">Сохранить настройки</button>
+        </div>
+      </article>
+
+      <!-- Step 2: Auth & Cookies -->
+      <article class="card">
+        <div class="card-head">
+          <span class="step-num">2</span>
+          <h2>Площадки, API и Cookies</h2>
+          <span class="vault-badge" id="vaultBadge">Шифрование</span>
+        </div>
+
+        <p class="muted">
+          Все токены, логины и cookies хранятся зашифровано локально. Можно войти через API или
+          открыть сайт в браузере и подхватить cookies в один клик.
+        </p>
+
+        <div id="providersList" class="providers-list"></div>
+      </article>
+    </section>
+
+    <!-- Step 3: CSV Upload & Audit -->
+    <section class="card">
+      <div class="card-head">
+        <span class="step-num">3</span>
+        <h2>Загрузка CSV-списка фильмов или сериалов</h2>
+      </div>
+
+      <div class="csv-layout">
+        <div class="dropzone" id="csvDropzone">
+          <input type="file" id="csvFileInput" accept=".csv" hidden />
+          <div class="drop-icon">📄</div>
+          <div class="drop-title">Перетащите .csv сюда или нажмите для выбора</div>
+          <div class="drop-sub">Кодировка UTF-8 / Windows-1251, разделитель «;» или «,» определяются автоматически</div>
+        </div>
+
+        <div class="workspace-csvs">
+          <div class="mini-head">Файлы CSV в папке проекта (1 клик):</div>
+          <div id="workspaceCsvList" class="csv-chips"></div>
+        </div>
+      </div>
+
+      <div id="csvPreviewBox" class="preview-box hidden">
+        <div class="preview-head">
+          <div>
+            <strong id="prevFileName"></strong>
+            <span class="tag" id="prevSchemaTag"></span>
+          </div>
+          <button class="btn-mini" id="closePreviewBtn" type="button">Скрыть</button>
+        </div>
+        <div class="stat-grid" id="prevStats"></div>
+        <div class="preview-actions">
+          <label class="toggle"><input type="checkbox" id="chkIncludeNeedsCheck" checked /> Включать строки со статусом «проверить / вероятно»</label>
+          <label class="toggle"><input type="checkbox" id="chkSkipCompleted" checked /> Сразу пропускать уже готовые на Дисках 2 и 3</label>
+          <button class="btn btn-primary" id="importCsvBtn" type="button">Добавить в очередь</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Queue Section -->
+    <section class="card">
+      <div class="queue-header">
+        <div class="card-head" style="margin:0;">
+          <h2>Очередь обработки</h2>
+          <span class="queue-summary" id="queueSummary">0 задач</span>
+        </div>
+        <div class="queue-controls">
+          <input type="text" id="searchInput" class="search-input" placeholder="Поиск по ПУ или названию..." />
+          <button class="btn btn-secondary" id="retryFailedBtn" type="button">↻ Повторить ошибки</button>
+          <button class="btn btn-secondary" id="clearDoneBtn" type="button">Очистить готовые</button>
+        </div>
+      </div>
+
+      <div class="tabs" id="stageTabs">
+        <button class="tab active" data-stage="all">Все</button>
+        <button class="tab" data-stage="queued">В очереди</button>
+        <button class="tab" data-stage="downloading">Скачивание</button>
+        <button class="tab" data-stage="transcoding">Сжатие</button>
+        <button class="tab" data-stage="extracting">Стиллы</button>
+        <button class="tab" data-stage="completed">Готово</button>
+        <button class="tab" data-stage="skipped">Пропущено</button>
+        <button class="tab" data-stage="failed">Ошибки</button>
+      </div>
+
+      <div class="table-wrap">
+        <table class="queue-table">
+          <thead>
+            <tr>
+              <th style="width:140px;">ПУ / Серия</th>
+              <th>Фильм / Источник</th>
+              <th style="width:130px;">Диск 1 (Загрузка)</th>
+              <th style="width:130px;">Диск 2 (480p 8fps)</th>
+              <th style="width:130px;">Диск 3 (Стиллы)</th>
+              <th style="width:150px;">Статус</th>
+              <th style="width:130px;">Действия</th>
+            </tr>
+          </thead>
+          <tbody id="tasksBody"></tbody>
+        </table>
+        <div class="empty-state hidden" id="emptyQueueState">
+          Очередь пуста. Загрузите CSV-файл выше, чтобы начать работу.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Folder Browser Modal -->
+  <div class="modal-backdrop hidden" id="folderModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="folderModalTitle">Выбор папки</h3>
+        <button class="btn-mini" id="closeFolderModal" type="button">✕</button>
+      </div>
+      <div class="roots-bar" id="rootsBar"></div>
+      <div class="input-group" style="margin: 10px 0;">
+        <button class="btn btn-secondary" id="folderUpBtn" type="button">↑ Вверх</button>
+        <input type="text" id="folderCurrentPath" readonly />
+      </div>
+      <div class="folder-list" id="folderList"></div>
+      <div class="input-group" style="margin-top: 10px;">
+        <input type="text" id="newFolderName" placeholder="Новая подпапка..." />
+        <button class="btn btn-secondary" id="createFolderBtn" type="button">+ Создать</button>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="cancelFolderBtn" type="button">Отмена</button>
+        <button class="btn btn-primary" id="selectFolderBtn" type="button">Выбрать эту папку</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auth / Cookies Modal -->
+  <div class="modal-backdrop hidden" id="authModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="authModalTitle">Вход на площадку</h3>
+        <button class="btn-mini" id="closeAuthModal" type="button">✕</button>
+      </div>
+      <div class="auth-body" id="authModalBody"></div>
+    </div>
+  </div>
+
+  <!-- Logs Modal -->
+  <div class="modal-backdrop hidden" id="logsModal">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h3 id="logsModalTitle">Журнал задачи</h3>
+        <button class="btn-mini" id="closeLogsModal" type="button">✕</button>
+      </div>
+      <pre class="logs-box" id="logsContent"></pre>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

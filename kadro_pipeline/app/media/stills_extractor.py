@@ -1,0 +1,898 @@
+"""Disk 1 -> Disk 3 stills extractor preserving 100% Kadroteka output structure.
+
+Resilient port of Kadroteka/Project/extract_film.py & extract.py:
+- Uses BinaryResolver (cross-platform ffmpeg/ffprobe)
+- Never aborts on missing color tags (assumes BT.709 SDR)
+- Automatically tone-maps HDR -> SDR (BT.709) instead of failing
+- Tolerates PTS timestamp gaps and DTS-only containers (e.g. old AVI)
+- Falls back from -copyts batch decoding to relative seeking if timestamps are broken
+- Emits identical Kadroteka folder/JSON/CSV/WebP layout
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import math
+import re
+import shutil
+import subprocess
+import threading
+import time
+from bisect import bisect_left
+from fractions import Fraction
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import numpy as np
+from PIL import Image, ImageCms, ImageDraw, ImageFont
+
+from app.config import BinaryResolver
+from app.media.probe import HDR_TRANSFERS, build_hdr_to_sdr_vf
+
+SRGB = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+ProgressCb = Optional[Callable[[float, str], None]]
+
+
+def write_json(path: Path, data: Any) -> None:
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
+def _run_cmd(args: list[str], env: dict[str, str], timeout: int = 1800) -> subprocess.CompletedProcess:
+    result = subprocess.run(args, capture_output=True, timeout=timeout, env=env)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode(errors="replace")[-2500:])
+    return result
+
+
+def probe_for_stills(path: Path, resolver: BinaryResolver) -> dict[str, Any]:
+    """Probe video stream, timeline, and color metadata (resilient to gaps and DTS-only)."""
+    _, ffprobe = resolver.require_ffmpeg()
+    env = resolver.subprocess_env()
+
+    result = _run_cmd(
+        [
+            str(ffprobe),
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_streams",
+            "-show_format",
+            "-show_packets",
+            "-show_entries",
+            "packet=pts,dts,duration",
+            "-of",
+            "json",
+            str(path),
+        ],
+        env=env,
+    )
+    data = json.loads(result.stdout.decode("utf-8", errors="replace"))
+    if not data.get("streams"):
+        raise ValueError("No video stream")
+    stream = data["streams"][0]
+
+    # Sample up to 32 decoded frames to catch untagged HDR
+    try:
+        decoded = _run_cmd(
+            [
+                str(ffprobe),
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-read_intervals",
+                "%+#32",
+                "-show_frames",
+                "-show_entries",
+                "frame=color_range,color_space,color_transfer,color_primaries,side_data_list",
+                "-of",
+                "json",
+                str(path),
+            ],
+            env=env,
+            timeout=120,
+        )
+        stream["decoded_color_samples"] = json.loads(decoded.stdout.decode("utf-8", errors="replace")).get("frames", [])
+    except Exception:
+        stream["decoded_color_samples"] = []
+
+    tb = Fraction(stream.get("time_base") or "1/1000")
+    rate_str = stream.get("avg_frame_rate") or stream.get("r_frame_rate") or "0/1"
+    try:
+        rate = Fraction(rate_str)
+    except (ValueError, ZeroDivisionError):
+        rate = Fraction(0)
+    fallback = Fraction(1, 1) / rate if rate else Fraction(0)
+
+    raw_packets = data.pop("packets", [])
+    packets: list[tuple[int, int]] = []
+    used_dts_fallback = False
+    for p in raw_packets:
+        ts = p.get("pts")
+        if ts is None:
+            ts = p.get("dts")
+            if ts is not None:
+                used_dts_fallback = True
+        if ts is not None:
+            dur = int(p.get("duration") or 0)
+            packets.append((int(ts), dur))
+
+    packets.sort(key=lambda item: item[0])
+    fmt_duration = 0.0
+    try:
+        fmt_duration = float((data.get("format") or {}).get("duration") or stream.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        fmt_duration = 0.0
+
+    if packets:
+        first = packets[0][0] * tb
+        end = max(pts * tb + (duration * tb if duration else fallback) for pts, duration in packets)
+        gaps = [
+            (float((a + dur) * tb - first), float(b * tb - first))
+            for (a, dur), (b, _) in zip(packets, packets[1:])
+            if b * tb - (a * tb + (dur * tb if dur else fallback)) > Fraction(1, 2)
+        ]
+        duration_sec = float(end - first)
+        if duration_sec <= 0 and fmt_duration > 0:
+            duration_sec = fmt_duration
+        timeline: dict[str, Any] = {
+            "first_pts": packets[0][0],
+            "time_base": str(tb),
+            "first_pts_seconds": float(first),
+            "duration_seconds": duration_sec,
+            "packet_count": len(packets),
+        }
+        if used_dts_fallback:
+            timeline["used_dts_fallback"] = True
+        if gaps:
+            timeline["gaps_warning"] = gaps[:10]
+    else:
+        if fmt_duration <= 0:
+            raise ValueError("No video timestamps or duration")
+        timeline = {
+            "first_pts": 0,
+            "time_base": str(tb),
+            "first_pts_seconds": 0.0,
+            "duration_seconds": fmt_duration,
+            "packet_count": 0,
+            "gaps_warning": [],
+        }
+
+    data["timeline"] = timeline
+    return data
+
+
+def resilient_color_policy(
+    stream: dict[str, Any],
+    resolver: BinaryResolver,
+    assume_bt709: bool = True,
+    tonemap_hdr: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    """Build FFmpeg color conversion filter; auto-tonemap HDR->SDR and assume BT.709 when untagged."""
+    properties = {
+        k: stream.get(k)
+        for k in ("color_space", "color_transfer", "color_primaries", "color_range")
+    }
+    samples = stream.get("decoded_color_samples") or []
+    side = json.dumps([stream.get("side_data_list", []), samples]).lower()
+
+    is_hdr = (
+        properties["color_transfer"] in HDR_TRANSFERS
+        or properties["color_primaries"] == "bt2020"
+        or any(s.get("color_transfer") in HDR_TRANSFERS for s in samples)
+        or any(s.get("color_primaries") == "bt2020" for s in samples)
+        or any(x in side for x in ("mastering display", "content light", "dovi", "dolby vision", "hdr10"))
+    )
+
+    if is_hdr and tonemap_hdr:
+        vf = build_hdr_to_sdr_vf(resolver) + ",scale=in_range=tv:out_range=pc,format=rgb24"
+        return vf, {
+            "source_properties": properties,
+            "interpretation": "hdr_tonemapped_to_bt709_sdr",
+            "color_verified": False,
+            "manual_review_required": True,
+            "output": "8-bit sRGB preview with embedded ICC (tone-mapped from HDR)",
+            "note": "HDR source automatically tone-mapped to BT.709 SDR.",
+        }
+
+    for key in list(properties.keys()):
+        values = {s[key] for s in samples if s.get(key) not in (None, "unknown", "unspecified")}
+        if properties[key] not in (None, "unknown", "unspecified"):
+            values.add(properties[key])
+        if values:
+            properties[key] = sorted(values)[0]
+
+    known = (
+        all(properties[k] == "bt709" for k in ("color_space", "color_transfer", "color_primaries"))
+        and properties["color_range"] in {"tv", "pc"}
+    )
+    if not known and not assume_bt709:
+        raise ValueError("Color metadata is missing and assume_bt709 is disabled")
+
+    input_range = properties["color_range"] if properties["color_range"] in {"tv", "pc"} else "tv"
+    # Use safe scale->rgb24 when colorspace filter might reject odd legacy tags like bt470bg/smpte170m
+    non_bt709 = any(
+        properties[k] not in (None, "unknown", "unspecified", "bt709")
+        for k in ("color_space", "color_transfer", "color_primaries")
+    )
+    if non_bt709:
+        vf = f"scale=in_range={input_range}:out_range=pc,format=rgb24"
+        interpretation = "legacy_sdr_to_srgb_assumption"
+    else:
+        vf = (
+            f"colorspace=iall=bt709:irange={input_range}:all=bt709:trc=srgb:range=pc:format=yuv444p12,"
+            "scale=in_range=pc:out_range=pc,format=rgb24"
+        )
+        interpretation = "bt709_sdr_from_metadata" if known else "bt709_sdr_assumption"
+
+    return vf, {
+        "source_properties": properties,
+        "interpretation": interpretation,
+        "color_verified": False,
+        "manual_review_required": True,
+        "output": "8-bit sRGB preview with embedded ICC",
+        "note": "Encoded source is preserved.",
+    }
+
+
+def _timestamps(stderr: bytes) -> tuple[list[int], Optional[Fraction]]:
+    text = stderr.decode(errors="replace")
+    bases = re.findall(r"config in time_base:\s*(\d+/\d+)", text)
+    pts = [int(v) for v in re.findall(r"\bn:\s*\d+\s+pts:\s*(-?\d+)\s+pts_time:", text)]
+    if pts and not bases:
+        return pts, Fraction(1, 1000)
+    return pts, Fraction(bases[0]) if bases else None
+
+
+def _detect_cuts(
+    path: Path, start: float, duration: float, threshold: float, origin: float, resolver: BinaryResolver
+) -> list[float]:
+    ffmpeg, _ = resolver.require_ffmpeg()
+    env = resolver.subprocess_env()
+    try:
+        result = _run_cmd(
+            [
+                str(ffmpeg),
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "info",
+                "-copyts",
+                "-ss",
+                str(start),
+                "-t",
+                str(duration),
+                "-i",
+                str(path),
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-vf",
+                f"scale=320:-2,select='gt(scene,{threshold})',showinfo",
+                "-fps_mode",
+                "vfr",
+                "-f",
+                "null",
+                "-",
+            ],
+            env=env,
+        )
+        pts, tb = _timestamps(result.stderr)
+        if not pts or tb is None:
+            return []
+        return sorted(
+            set(
+                float(p * tb) - origin
+                for p in pts
+                if start + 0.001 < float(p * tb) - origin < start + duration - 0.001
+            )
+        )
+    except Exception:
+        return []
+
+
+def _extract_single_frame(
+    path: Path,
+    position: float,
+    vf: str,
+    max_width: int,
+    origin: float,
+    resolver: BinaryResolver,
+) -> tuple[Image.Image, int, Fraction]:
+    """Extract one frame with resilient fallback from -copyts to relative seeking."""
+    ffmpeg, _ = resolver.require_ffmpeg()
+    env = resolver.subprocess_env()
+    scale = f",scale=w='min(iw,{max_width})':h=-2" if max_width else ""
+
+    # Attempt 1: fast seek with -copyts
+    try:
+        res = _run_cmd(
+            [
+                str(ffmpeg),
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "info",
+                "-copyts",
+                "-ss",
+                f"{max(0.0, position):.6f}",
+                "-i",
+                str(path),
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-vf",
+                "showinfo," + vf + scale,
+                "-frames:v",
+                "1",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "png",
+                "-",
+            ],
+            env=env,
+            timeout=120,
+        )
+        pts, tb = _timestamps(res.stderr)
+        if res.stdout and pts and tb is not None and abs(float(pts[0] * tb) - (origin + position)) <= 1.5:
+            return Image.open(io.BytesIO(res.stdout)).convert("RGB"), pts[0], tb
+    except Exception:
+        pass
+
+    # Attempt 2: standard relative seek (no -copyts, handles broken container timestamps)
+    try:
+        res = _run_cmd(
+            [
+                str(ffmpeg),
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "info",
+                "-ss",
+                f"{max(0.0, position):.6f}",
+                "-i",
+                str(path),
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-vf",
+                "showinfo," + vf + scale,
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "png",
+                "-",
+            ],
+            env=env,
+            timeout=120,
+        )
+        if res.stdout:
+            pts, tb = _timestamps(res.stderr)
+            if pts and tb is not None:
+                return Image.open(io.BytesIO(res.stdout)).convert("RGB"), pts[0], tb
+            return Image.open(io.BytesIO(res.stdout)).convert("RGB"), int(round(position * 1000)), Fraction(1, 1000)
+    except Exception:
+        pass
+
+    # Attempt 3: plain RGB24 fallback (in case colorspace filter rejects unusual pixel format)
+    res = _run_cmd(
+        [
+            str(ffmpeg),
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "info",
+            "-ss",
+            f"{max(0.0, position):.6f}",
+            "-i",
+            str(path),
+            "-map",
+            "0:v:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            "format=rgb24" + scale,
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "png",
+            "-",
+        ],
+        env=env,
+        timeout=120,
+    )
+    if not res.stdout:
+        raise ValueError(f"No frame decoded at position {position:.3f}s")
+    return Image.open(io.BytesIO(res.stdout)).convert("RGB"), int(round(position * 1000)), Fraction(1, 1000)
+
+
+def _batch_frames(
+    path: Path,
+    positions: list[float],
+    vf: str,
+    max_width: int,
+    origin: float,
+    output: Path,
+    resolver: BinaryResolver,
+) -> dict[float, tuple[Path, int, Fraction]]:
+    """Decode contiguous interval once; returns mapping position -> (png_path, pts, tb)."""
+    ffmpeg, _ = resolver.require_ffmpeg()
+    env = resolver.subprocess_env()
+    folder = output / "_batch"
+    folder.mkdir(exist_ok=True)
+    targets = sorted(set(positions))
+    terms = []
+    for position in targets:
+        target = origin + position - 1e-7
+        terms.append(f"gte(t,{target:.9f})*if(isnan(prev_pts),1,lt(prev_pts*TB,{target:.9f}))")
+
+    def balanced_sum(items: list[str]) -> str:
+        if len(items) == 1:
+            return items[0]
+        middle = len(items) // 2
+        return "(" + balanced_sum(items[:middle]) + "+" + balanced_sum(items[middle:]) + ")"
+
+    expression = "gt(" + balanced_sum(terms) + ",0)"
+    scale = f",scale=w='min(iw,{max_width})':h=-2" if max_width else ""
+    start = max(0.0, targets[0] - 2.0)
+    span = targets[-1] - start + 2.0
+
+    result = _run_cmd(
+        [
+            str(ffmpeg),
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "info",
+            "-copyts",
+            "-ss",
+            str(start),
+            "-t",
+            str(span),
+            "-i",
+            str(path),
+            "-map",
+            "0:v:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            f"select='{expression}',showinfo," + vf + scale,
+            "-fps_mode",
+            "passthrough",
+            "-c:v",
+            "png",
+            str(folder / "%06d.png"),
+        ],
+        env=env,
+    )
+    (output / "batch-decode.log").write_bytes(result.stderr)
+    pts, tb = _timestamps(result.stderr)
+    images = sorted(p for p in folder.glob("*.png") if not p.name.startswith("."))
+    if not images or tb is None or len(images) != len(pts):
+        raise ValueError(f"Batch image/PTS mismatch: {len(images)} images / {len(pts)} PTS")
+    actual = [float(p * tb) - origin for p in pts]
+    mapping: dict[float, tuple[Path, int, Fraction]] = {}
+    for position in targets:
+        i = bisect_left(actual, position - 1e-7)
+        if i == len(actual) or actual[i] - position > 0.25:
+            raise ValueError(f"Batch extraction missed target {position}")
+        mapping[position] = (images[i], pts[i], tb)
+    return mapping
+
+
+def _analyze_frame(image: Image.Image) -> dict[str, Any]:
+    small = image.copy()
+    small.thumbnail((320, 320))
+    grey = np.asarray(small.convert("L"), dtype=np.float32)
+    h, w = grey.shape
+
+    def border(mask: np.ndarray) -> int:
+        cap = max(1, int(len(mask) * 0.2))
+        count = 0
+        for value in mask[:cap]:
+            if not value:
+                break
+            count += 1
+        return 0 if count == cap else count
+
+    rows = np.mean(grey <= 8, axis=1) >= 0.98
+    cols = np.mean(grey <= 8, axis=0) >= 0.98
+    top, bottom, left, right = border(rows), border(rows[::-1]), border(cols), border(cols[::-1])
+    crop = small.crop((left, top, w - right, h - bottom))
+    a = np.asarray(crop.convert("L"), dtype=np.float32)
+    lap = a[:-2, 1:-1] + a[2:, 1:-1] + a[1:-1, :-2] + a[1:-1, 2:] - 4 * a[1:-1, 1:-1]
+    sharp = float(lap.var()) if lap.size else 0.0
+    lum = float(a.mean() / 255)
+    ar = np.asarray(crop, dtype=np.float32)
+    hash_pixels = np.asarray(crop.convert("L").resize((9, 8), Image.Resampling.LANCZOS))
+    bits = hash_pixels[:, 1:] > hash_pixels[:, :-1]
+    dhash = sum(int(bit) << i for i, bit in enumerate(bits.flatten()))
+    q = crop.quantize(colors=5, method=Image.Quantize.MEDIANCUT)
+    pal = q.getpalette() or []
+    palette = [
+        {"hex": "#%02x%02x%02x" % tuple(pal[i * 3 : i * 3 + 3]), "fraction": round(count / (crop.width * crop.height), 4)}
+        for count, i in sorted(q.getcolors() or [], reverse=True)
+    ]
+    return {
+        "sharpness_laplacian": sharp,
+        "luminance": lum,
+        "mean_rgb": ar.mean(axis=(0, 1)).tolist(),
+        "dhash": f"{dhash:016x}",
+        "palette": palette,
+        "analysis_crop_hypothesis": {"left": left / w, "top": top / h, "right": right / w, "bottom": bottom / h},
+        "flags": (["low_luminance"] if lum < 0.12 else []) + (["low_detail"] if sharp < 20 else []),
+    }
+
+
+def _timecode(seconds: float) -> str:
+    milliseconds = max(0, round(seconds * 1000))
+    hours, remainder = divmod(milliseconds, 3600000)
+    minutes, remainder = divmod(remainder, 60000)
+    secs, ms = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{ms:03d}"
+
+
+def _contact_sheet(output: Path, records: list[dict[str, Any]], assumption: bool) -> list[str]:
+    selected = [r for r in records if r["selected_by_sharpness"]]
+    fonts = [
+        "C:/Windows/Fonts/arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    font = next((ImageFont.truetype(p, 16) for p in fonts if Path(p).exists()), ImageFont.load_default())
+    pages: list[str] = []
+    for offset in range(0, len(selected), 24):
+        group = selected[offset : offset + 24]
+        sheet = Image.new("RGB", (1280, 70 + math.ceil(len(group) / 4) * 220), "#15171b")
+        draw = ImageDraw.Draw(sheet)
+        title = "Кадры-кандидаты - редакторский отбор не выполнен"
+        draw.text((14, 10), title, font=font, fill="white")
+        draw.text(
+            (14, 35),
+            "Цвет: предположение BT.709 SDR; требует проверки"
+            if assumption
+            else "Цветовой тракт: BT.709 → sRGB; требуется визуальная проверка",
+            font=font,
+            fill="#e7c56d",
+        )
+        for i, item in enumerate(group):
+            x, y = (i % 4) * 320, (i // 4) * 220 + 70
+            with Image.open(output / item["image"]) as im:
+                im.thumbnail((312, 176), Image.Resampling.LANCZOS)
+                sheet.paste(im, (x + (320 - im.width) // 2, y + (176 - im.height) // 2))
+            draw.text((x + 7, y + 182), item["timecode"] + "  " + item["id"], font=font, fill="white")
+        name = f"contact-sheet-{len(pages) + 1:02d}.jpg"
+        sheet.save(output / name, quality=92, icc_profile=SRGB)
+        pages.append(name)
+    return pages
+
+
+def _extract_chunk(
+    path: Path,
+    output: Path,
+    resolver: BinaryResolver,
+    start: float,
+    duration: float,
+    threshold: float,
+    max_width: int,
+    assume_bt709: bool,
+    tonemap_hdr: bool,
+    max_window: float,
+    verified_metadata: dict[str, Any],
+    verified_digest: str,
+    cancel_event: Optional[threading.Event] = None,
+) -> dict[str, Any]:
+    metadata = verified_metadata
+    vf, color = resilient_color_policy(metadata["streams"][0], resolver, assume_bt709, tonemap_hdr)
+    origin = float(metadata["timeline"]["first_pts_seconds"])
+    boundaries = [start] + _detect_cuts(path, start, duration, threshold, origin, resolver) + [start + duration]
+
+    output.mkdir(parents=True, exist_ok=False)
+    (output / "frames").mkdir()
+
+    positions: list[float] = []
+    for a, b in zip(boundaries, boundaries[1:]):
+        windows = max(1, math.ceil((b - a) / max_window))
+        for window in range(windows):
+            lo = a + (b - a) * window / windows
+            hi = a + (b - a) * (window + 1) / windows
+            positions.extend(lo + (hi - lo) * fraction for fraction in (0.25, 0.5, 0.75))
+
+    batch_map: Optional[dict[float, tuple[Path, int, Fraction]]] = None
+    try:
+        batch_map = _batch_frames(path, positions, vf, max_width, origin, output, resolver)
+    except Exception:
+        # Clean partial batch folder and fall back seamlessly to per-frame resilient decode
+        shutil.rmtree(output / "_batch", ignore_errors=True)
+        batch_map = None
+
+    records: list[dict[str, Any]] = []
+    for plan, (a, b) in enumerate(zip(boundaries, boundaries[1:]), 1):
+        windows = max(1, math.ceil((b - a) / max_window))
+        for window in range(windows):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Извлечение стиллов остановлено пользователем")
+            lo = a + (b - a) * window / windows
+            hi = a + (b - a) * (window + 1) / windows
+            group: list[dict[str, Any]] = []
+            seen: set[int] = set()
+            for candidate, fraction in enumerate((0.25, 0.5, 0.75), 1):
+                requested = lo + (hi - lo) * fraction
+                if batch_map is not None and requested in batch_map:
+                    file, pts, tb = batch_map[requested]
+                    with Image.open(file) as src_im:
+                        im = src_im.convert("RGB")
+                    actual = float(pts * tb) - origin
+                else:
+                    try:
+                        im, pts, tb = _extract_single_frame(path, requested, vf, max_width, origin, resolver)
+                    except Exception:
+                        continue
+                    actual = requested
+                if pts in seen or actual >= hi + 1.5:
+                    continue
+                seen.add(pts)
+                ident = f"p{plan:04d}w{window + 1:02d}c{candidate}"
+                name = "frames/" + ident + ".webp"
+                im.save(output / name, format="WEBP", lossless=True, method=0, icc_profile=SRGB)
+                stats = _analyze_frame(im)
+                similar = []
+                for prev in records:
+                    distance = bin(int(stats["dhash"], 16) ^ int(prev["analysis"]["dhash"], 16)).count("1")
+                    delta = max(abs(x - y) for x, y in zip(stats["mean_rgb"], prev["analysis"]["mean_rgb"]))
+                    if distance <= 4 and delta < 12:
+                        similar.append(prev["id"])
+                item = {
+                    "id": ident,
+                    "image": name,
+                    "width": im.width,
+                    "height": im.height,
+                    "requested_seconds": requested,
+                    "actual_seconds": actual,
+                    "source_pts": pts,
+                    "source_time_base": str(tb),
+                    "source_pts_seconds": float(pts * tb),
+                    "timecode": _timecode(actual),
+                    "plan_start": a,
+                    "plan_end": b,
+                    "sampling_window_start": lo,
+                    "sampling_window_end": hi,
+                    "analysis": stats,
+                    "possible_duplicates": similar,
+                    "selected_by_sharpness": False,
+                    "editorial_status": "pending",
+                    "operator_tags": {},
+                    "description_ru": None,
+                }
+                records.append(item)
+                group.append(item)
+            if group:
+                max(group, key=lambda r: r["analysis"]["sharpness_laplacian"])["selected_by_sharpness"] = True
+
+    if not records:
+        raise RuntimeError("Не удалось извлечь ни одного кадра из фрагмента")
+
+    pages = _contact_sheet(output, records, color["interpretation"] in ("bt709_sdr_assumption", "legacy_sdr_to_srgb_assumption"))
+    result = {
+        "source_path": str(path),
+        "source_sha256": verified_digest,
+        "source_metadata": metadata,
+        "color_pipeline": color,
+        "parameters": {
+            "start": start,
+            "duration": duration,
+            "scene_threshold": threshold,
+            "max_width": max_width,
+            "max_sampling_window_seconds": max_window,
+        },
+        "detected_plan_boundaries_seconds": boundaries,
+        "frames": records,
+        "contact_sheets": pages,
+    }
+    write_json(output / "catalog.json", result)
+    if (output / "_batch").exists():
+        shutil.rmtree(output / "_batch", ignore_errors=True)
+    with (output / "editorial.csv").open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["id", "image", "timecode", "source_pts", "time_base", "selected", "status", "description_ru", "tags_ru", "flags"])
+        for r in records:
+            writer.writerow(
+                [
+                    r["id"],
+                    r["image"],
+                    r["timecode"],
+                    r["source_pts"],
+                    r["source_time_base"],
+                    r["selected_by_sharpness"],
+                    "pending",
+                    "",
+                    "",
+                    ",".join(r["analysis"]["flags"]),
+                ]
+            )
+    return result
+
+
+def extract_stills_to_disk3(
+    source: Path,
+    output_dir: Path,
+    resolver: BinaryResolver,
+    chunk_seconds: int = 300,
+    assume_bt709: bool = True,
+    tonemap_hdr: bool = True,
+    max_width: int = 1920,
+    threshold: float = 0.30,
+    start: float = 0.0,
+    duration: Optional[float] = None,
+    progress_cb: ProgressCb = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> dict[str, Any]:
+    """Process a source video into resumable Kadroteka-compatible chunks on Disk 3."""
+    source = Path(source).resolve()
+    output_dir = Path(output_dir).resolve()
+    if not math.isfinite(chunk_seconds) or not 1 <= chunk_seconds <= 600:
+        raise ValueError("Chunk duration must be 1-600 seconds")
+
+    digest = hashlib.sha256()
+    with source.open("rb") as handle:
+        for block in iter(lambda: handle.read(4 * 1024 * 1024), b""):
+            digest.update(block)
+    sha256_hex = digest.hexdigest()
+
+    identity = {
+        "source": str(source),
+        "sha256": sha256_hex,
+        "chunk_seconds": chunk_seconds,
+        "assume_bt709": assume_bt709,
+        "max_width": max_width,
+        "threshold": threshold,
+        "start": start,
+        "duration": duration,
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint = output_dir / "job.json"
+
+    metadata = None
+    job: dict[str, Any]
+    if checkpoint.exists():
+        try:
+            saved_job = json.loads(checkpoint.read_text(encoding="utf-8"))
+        except ValueError:
+            saved_job = {}
+        if saved_job.get("identity") == identity:
+            job = saved_job
+        elif saved_job.get("identity", {}).get("sha256") == sha256_hex and saved_job.get("status") == "awaiting_visual_review":
+            if progress_cb:
+                progress_cb(100.0, "Стиллы уже готовы (дедуп)")
+            return saved_job
+        else:
+            # New source for same cert folder: archive stale checkpoint and start cleanly
+            shutil.rmtree(output_dir, ignore_errors=True)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            saved_job = {}
+            job = {}
+    else:
+        job = {}
+
+    if not job:
+        metadata = probe_for_stills(source, resolver)
+        available = float(metadata["timeline"]["duration_seconds"])
+        if available <= 0:
+            raise ValueError("Invalid video duration")
+        length = available - start if duration is None else min(duration, available - start)
+        if not math.isfinite(length) or length <= 0:
+            raise ValueError("Invalid duration")
+        resilient_color_policy(metadata["streams"][0], resolver, assume_bt709, tonemap_hdr)
+        job = {
+            "identity": identity,
+            "source_metadata": metadata,
+            "status": "extracting",
+            "start": start,
+            "duration": length,
+            "chunks": [],
+            "editorial_review": "pending",
+        }
+        for index in range(math.ceil(length / chunk_seconds)):
+            offset = index * chunk_seconds
+            job["chunks"].append(
+                {
+                    "id": f"chunk-{index + 1:03d}",
+                    "start": start + offset,
+                    "duration": min(chunk_seconds, length - offset),
+                    "status": "pending",
+                }
+            )
+        write_json(checkpoint, job)
+
+    total_chunks = max(1, len(job["chunks"]))
+    total_frames = 0
+    for idx, chunk in enumerate(job["chunks"]):
+        if cancel_event and cancel_event.is_set():
+            job["status"] = "interrupted"
+            write_json(checkpoint, job)
+            raise InterruptedError("Извлечение стиллов остановлено пользователем")
+
+        folder = output_dir / chunk["id"]
+        catalog = folder / "catalog.json"
+        if catalog.exists():
+            try:
+                saved = json.loads(catalog.read_text(encoding="utf-8"))
+                if (
+                    saved.get("source_sha256") == sha256_hex
+                    and all((folder / f["image"]).is_file() for f in saved.get("frames", []))
+                    and all((folder / name).is_file() for name in saved.get("contact_sheets", []))
+                ):
+                    chunk.update(status="extracted", candidates=len(saved["frames"]), contact_sheets=saved["contact_sheets"])
+                    chunk.pop("error", None)
+                    total_frames += len(saved["frames"])
+                    write_json(checkpoint, job)
+                    if progress_cb:
+                        progress_cb(((idx + 1) / total_chunks) * 100.0, f"Чанк {idx + 1}/{total_chunks} готов (кеш)")
+                    continue
+            except Exception:
+                pass
+            folder.rename(output_dir / (chunk["id"] + f"-interrupted-{time.time_ns()}"))
+        elif folder.exists():
+            folder.rename(output_dir / (chunk["id"] + f"-interrupted-{time.time_ns()}"))
+
+        chunk["status"] = "extracting"
+        job["status"] = "extracting"
+        write_json(checkpoint, job)
+        if progress_cb:
+            progress_cb((idx / total_chunks) * 95.0, f"Нарезка стиллов: чанк {idx + 1}/{total_chunks}...")
+
+        try:
+            result = _extract_chunk(
+                path=source,
+                output=folder,
+                resolver=resolver,
+                start=chunk["start"],
+                duration=chunk["duration"],
+                threshold=threshold,
+                max_width=max_width,
+                assume_bt709=assume_bt709,
+                tonemap_hdr=tonemap_hdr,
+                max_window=30.0,
+                verified_metadata=job["source_metadata"],
+                verified_digest=sha256_hex,
+                cancel_event=cancel_event,
+            )
+        except Exception as exc:
+            chunk["status"] = "failed"
+            chunk["error"] = str(exc)
+            job["status"] = "interrupted"
+            write_json(checkpoint, job)
+            raise
+
+        chunk.update(status="extracted", candidates=len(result["frames"]), contact_sheets=result["contact_sheets"])
+        chunk.pop("error", None)
+        total_frames += len(result["frames"])
+        write_json(checkpoint, job)
+        if progress_cb:
+            progress_cb(((idx + 1) / total_chunks) * 98.0, f"Чанк {idx + 1}/{total_chunks}: {len(result['frames'])} кадров")
+
+    job["status"] = "awaiting_visual_review"
+    write_json(checkpoint, job)
+    if progress_cb:
+        progress_cb(100.0, f"Готово: {total_frames} кадров ({total_chunks} чанков)")
+    return job
