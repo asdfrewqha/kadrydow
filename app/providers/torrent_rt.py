@@ -23,7 +23,7 @@ from app.providers.base import (
     ProviderNonVideoError,
     ResolvedMediaItem,
 )
-from app.providers.bencode import inspect_torrent_files
+from app.providers.bencode import extract_torrent_metadata, inspect_torrent_files
 from app.security import cookies_netscape_to_dict, httpx_jar_to_netscape
 
 CHROME_UA = (
@@ -94,8 +94,18 @@ class RuTrackerProvider(DownloadProvider):
                     or f"_t{topic_id}.torrent" in low
                     or f"_{topic_id}.torrent" in low
                     or low.startswith(f"{topic_id}.")
+                    or low == f"t{topic_id}.torrent"
                 ) and cand.stat().st_size > 20:
                     return cand
+            # Fallback: inspect bencoded comment/publisher-url inside .torrent (e.g. CHARADE.torrent)
+            for cand in directory.glob("*.torrent"):
+                try:
+                    if cand.stat().st_size > 20:
+                        meta = extract_torrent_metadata(cand.read_bytes(), cand.name)
+                        if meta.get("topic_id") == topic_id:
+                            return cand
+                except OSError:
+                    continue
         return None
 
     def _get_session_cookies(self) -> dict[str, str]:

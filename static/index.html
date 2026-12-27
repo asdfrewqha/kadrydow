@@ -117,10 +117,10 @@
 
       <div class="csv-layout">
         <div class="dropzone" id="csvDropzone">
-          <input type="file" id="csvFileInput" accept=".csv" hidden />
+          <input type="file" id="csvFileInput" accept=".csv,.torrent" multiple hidden />
           <div class="drop-icon">📄</div>
-          <div class="drop-title">Перетащите .csv сюда или нажмите для выбора</div>
-          <div class="drop-sub">Кодировка UTF-8 / Windows-1251, разделитель «;» или «,» определяются автоматически</div>
+          <div class="drop-title">Перетащите сюда .csv список ИЛИ .torrent файлы (можно пачкой)</div>
+          <div class="drop-sub">Для .torrent номер ПУ и фильм автоматически подтянутся из стартовых списков по ID раздачи</div>
         </div>
 
         <div class="workspace-csvs">
@@ -164,6 +164,7 @@
           <input type="text" id="searchInput" class="search-input" placeholder="Поиск по ПУ или названию..." />
           <button class="btn btn-secondary" id="retryFailedBtn" type="button">↻ Повторить ошибки</button>
           <button class="btn btn-secondary" id="clearDoneBtn" type="button">Очистить готовые</button>
+          <button class="btn btn-danger" id="clearAllBtn" type="button">🗑 Очистить всё</button>
         </div>
       </div>
 
