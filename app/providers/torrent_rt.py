@@ -8,7 +8,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+from urllib.parse import urlencode
 
 import httpx
 
@@ -23,7 +24,12 @@ from app.providers.base import (
     ResolvedMediaItem,
 )
 from app.providers.bencode import inspect_torrent_files
-from app.security import cookies_netscape_to_dict, normalize_cookie_input
+from app.security import cookies_netscape_to_dict, httpx_jar_to_netscape
+
+CHROME_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 ARIA_PCT_RE = re.compile(r"\((\d{1,3})%\)")
 ARIA_SPD_RE = re.compile(r"DL:([0-9.]+[KMG]?i?B)")
@@ -45,57 +51,121 @@ class RuTrackerProvider(DownloadProvider):
         creds = self.vault.get("rutracker")
         return cookies_netscape_to_dict(creds.get("cookies_netscape") or "")
 
+    def _has_bb_session(self, cookies: dict[str, str]) -> bool:
+        val = (cookies.get("bb_session") or "").strip()
+        return bool(val and val.lower() != "deleted")
+
+    async def login_with_password(self, username: str, password: str, base_url: str = "") -> dict[str, Any]:
+        """Log in to RuTracker using proper CP1251 form encoding and save verified cookies."""
+        base = (base_url or self.settings.rutracker_base_url).rstrip("/")
+        login_url = f"{base}/forum/login.php"
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=25.0,
+            trust_env=True,
+            headers={"User-Agent": CHROME_UA, "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"},
+        ) as client:
+            # Prime session cookies first
+            init_resp = await client.get(login_url)
+            init_low = init_resp.text.lower()
+            if "cap_sid" in init_low or "cap_code_" in init_low:
+                raise ProviderAuthError(
+                    "RuTracker запросил капчу при входе. Нажмите «🌐 Открыть окно входа» выше — "
+                    "войдите один раз в открывшемся окне, и Cookies сохранятся автоматически."
+                )
+
+            encoded_body = urlencode(
+                {
+                    "login_username": username,
+                    "login_password": password,
+                    "login": "Вход",
+                },
+                encoding="cp1251",
+                errors="replace",
+            ).encode("ascii")
+
+            resp = await client.post(
+                login_url,
+                content=encoded_body,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Referer": login_url,
+                    "Origin": base,
+                },
+            )
+            resp_low = resp.text.lower()
+            if "cap_sid" in resp_low or "cap_code_" in resp_low or "g-recaptcha" in resp_low:
+                raise ProviderAuthError(
+                    "RuTracker запросил капчу при входе. Нажмите «🌐 Открыть окно входа» выше — "
+                    "войдите один раз в открывшемся окне, и Cookies сохранятся автоматически."
+                )
+
+            netscape_text, count = httpx_jar_to_netscape(client.cookies.jar, "rutracker")
+            cookie_dict = cookies_netscape_to_dict(netscape_text)
+            if not self._has_bb_session(cookie_dict):
+                raise ProviderAuthError(
+                    "RuTracker не принял логин/пароль (сессия bb_session не получена). "
+                    "Проверьте данные или войдите через «🌐 Открыть окно входа»."
+                )
+
+            self.vault.update(
+                "rutracker",
+                username=username,
+                password=password,
+                login_url=login_url,
+                cookies_netscape=netscape_text,
+            )
+            return {
+                "ok": True,
+                "cookie_count": count,
+                "message": f"Вход на RuTracker выполнен! Сохранено cookies: {count} шт.",
+            }
+
     async def _login_if_needed(self) -> dict[str, str]:
         cookies = self._get_session_cookies()
-        if cookies:
+        if self._has_bb_session(cookies):
             return cookies
         creds = self.vault.get("rutracker")
         username = creds.get("username") or ""
         password = creds.get("password") or ""
         if not username or not password:
             raise ProviderAuthError(
-                "RuTracker не авторизован. Введите логин/пароль или подхватите Cookies из браузера."
+                "RuTracker не авторизован. Нажмите «🌐 Открыть окно входа» или введите логин/пароль."
             )
-        base = self.settings.rutracker_base_url.rstrip("/")
-        async with httpx.AsyncClient(follow_redirects=True, timeout=20.0, trust_env=True) as client:
-            resp = await client.post(
-                f"{base}/forum/login.php",
-                data={
-                    "login_username": username,
-                    "login_password": password,
-                    "login": "Вход",
-                },
-                headers={"User-Agent": "Mozilla/5.0 KadroPipeline/2.0"},
-            )
-            if "captcha" in resp.text.lower() or "cap_sid" in resp.text.lower():
-                raise ProviderAuthError(
-                    "RuTracker запросил капчу при входе. Войдите через браузер и нажмите «Подхватить Cookies»."
-                )
-            jar = dict(client.cookies)
-            if not jar.get("bb_session"):
-                raise ProviderAuthError("Неверный логин/пароль RuTracker или требуется вход через браузер.")
-            raw_hdr = "; ".join(f"{k}={v}" for k, v in jar.items())
-            self.vault.update("rutracker", cookies_netscape=normalize_cookie_input(raw_hdr, "rutracker.org"))
-            return jar
+        await self.login_with_password(username, password)
+        return self._get_session_cookies()
 
     async def resolve(self, task: TaskRecord) -> list[ResolvedMediaItem]:
         topic_id = _extract_topic_id(task)
         cookies = await self._login_if_needed()
         base = self.settings.rutracker_base_url.rstrip("/")
         dl_url = f"{base}/forum/dl.php?t={topic_id}"
-        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, trust_env=True, cookies=cookies) as client:
-            resp = await client.get(
-                dl_url,
-                headers={"Referer": f"{base}/forum/viewtopic.php?t={topic_id}", "User-Agent": "Mozilla/5.0 KadroPipeline/2.0"},
-            )
-            if resp.status_code in (401, 403):
-                raise ProviderAuthError("Сессия RuTracker истекла. Обновите Cookies в настройках.")
-            data = resp.content
-            if not data or not data.startswith(b"d"):
-                text = data[:2000].decode("utf-8", errors="ignore").lower()
-                if "login" in text or "captcha" in text:
-                    raise ProviderAuthError("RuTracker требует повторного входа/Cookies.")
-                raise ProviderError("RuTracker не вернул корректный .torrent файл (возможно, раздача удалена).", retryable=False)
+
+        async def _fetch_torrent(ck: dict[str, str]) -> httpx.Response:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, trust_env=True, cookies=ck) as client:
+                return await client.get(
+                    dl_url,
+                    headers={"Referer": f"{base}/forum/viewtopic.php?t={topic_id}", "User-Agent": CHROME_UA},
+                )
+
+        resp = await _fetch_torrent(cookies)
+        data = resp.content
+        expired = resp.status_code in (401, 403) or (not data or not data.startswith(b"d"))
+        if expired:
+            creds = self.vault.get("rutracker")
+            if creds.get("username") and creds.get("password"):
+                self.vault.update("rutracker", cookies_netscape="")
+                await self.login_with_password(creds["username"], creds["password"])
+                resp = await _fetch_torrent(self._get_session_cookies())
+                data = resp.content
+
+        if resp.status_code in (401, 403):
+            raise ProviderAuthError("Сессия RuTracker истекла. Обновите вход через «🌐 Открыть окно входа».")
+        if not data or not data.startswith(b"d"):
+            text = data[:2000].decode("utf-8", errors="ignore").lower()
+            if "login" in text or "captcha" in text:
+                raise ProviderAuthError("RuTracker требует повторного входа/Cookies.")
+            raise ProviderError("RuTracker не вернул корректный .torrent файл (возможно, раздача удалена).", retryable=False)
 
         info = inspect_torrent_files(data)
         if not info["has_video"]:

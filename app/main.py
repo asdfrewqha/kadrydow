@@ -11,7 +11,9 @@ from typing import Any, Optional
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
+from app.browser_auth import BrowserLoginManager
 from app.config import (
     APP_ROOT,
     PRESETS_CSV_DIR,
@@ -33,9 +35,23 @@ from app.models import (
     SettingsUpdate,
 )
 from app.network import check_network_status, fetch_external_ip_info
+from app.providers.base import ProviderAuthError
 from app.providers.kinopub import KinopubProvider
-from app.security import CredentialVault, import_cookies_from_browser, normalize_cookie_input
+from app.providers.torrent_rt import RuTrackerProvider
+from app.providers.web_hls import WebHlsProvider
+from app.security import CredentialVault, PROVIDER_LOGIN_URLS, import_cookies_from_browser, normalize_cookie_input
 from app.worker import PipelineWorker
+
+
+class DirectLoginBody(BaseModel):
+    username: str = ""
+    password: str = ""
+    login_url: str = ""
+
+
+class BrowserLoginBody(BaseModel):
+    login_url: str = ""
+    custom_domain: str = ""
 
 
 class WebSocketHub:
@@ -140,18 +156,21 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
     db = PipelineDB(db_path=db_path)
     vault = CredentialVault(vault_dir=vault_dir)
     worker = PipelineWorker(db=db, vault=vault, broadcast_cb=ws_hub.broadcast)
+    browser_auth = BrowserLoginManager()
     install_state: dict[str, Any] = {"busy": False, "percent": 0.0, "message": "", "error": ""}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
+        await browser_auth.shutdown()
         await worker.pause()
         db.close()
 
-    app = FastAPI(title="KadroPipeline", version="2.0.0", lifespan=lifespan)
+    app = FastAPI(title="KadroPipeline", version="2.1.0", lifespan=lifespan)
     app.state.db = db
     app.state.vault = vault
     app.state.worker = worker
+    app.state.browser_auth = browser_auth
 
     # System & All-in-One Component Installer
     @app.get("/api/system/status")
@@ -302,6 +321,82 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
             raise HTTPException(status_code=400, detail=str(exc))
         vault.update(p, cookies_netscape=netscape_text)
         return {"ok": True, "count": count, "provider": vault.summary(p)}
+
+    @app.post("/api/credentials/{provider}/login")
+    async def api_direct_login(provider: str, req: DirectLoginBody):
+        p = provider.lower().strip()
+        username = req.username.strip()
+        password = req.password
+        if not username or not password:
+            raise HTTPException(status_code=400, detail="Введите логин и пароль.")
+        cfg = db.get_settings()
+        resolver = BinaryResolver(cfg)
+        try:
+            if p == "rutracker":
+                res = await RuTrackerProvider(cfg, vault, resolver).login_with_password(
+                    username, password, base_url=req.login_url.split("/forum/")[0] if "/forum/" in req.login_url else ""
+                )
+            elif p == "kinopub":
+                res = await KinopubProvider(cfg, vault, resolver).login_with_password(
+                    username, password, login_url=req.login_url
+                )
+            else:
+                site_url = req.login_url.strip() or PROVIDER_LOGIN_URLS.get(p, "")
+                res = await WebHlsProvider(cfg, vault, resolver).login_with_password(
+                    site_url, username, password, vault_key=p
+                )
+        except ProviderAuthError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Ошибка входа: {exc}")
+
+        summary = vault.summary(p)
+        await ws_hub.broadcast({"type": "auth_updated", "provider": p, "summary": summary, "message": res.get("message", "")})
+        return {**res, "provider": summary}
+
+    @app.post("/api/credentials/{provider}/browser-login/start")
+    async def api_browser_login_start(provider: str, req: BrowserLoginBody):
+        p = provider.lower().strip()
+        login_url = req.login_url.strip() or vault.get(p).get("login_url") or PROVIDER_LOGIN_URLS.get(p, "")
+
+        async def _on_captured(prov: str, count: int, summary: dict[str, Any]) -> None:
+            await ws_hub.broadcast(
+                {
+                    "type": "auth_updated",
+                    "provider": prov,
+                    "count": count,
+                    "summary": summary,
+                    "message": f"Вход выполнен! Автоматически сохранено cookies: {count} шт.",
+                }
+            )
+
+        try:
+            status = await browser_auth.start_session(p, login_url, vault, on_captured_cb=_on_captured)
+            return {"ok": True, **status}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/credentials/{provider}/browser-login/finish")
+    async def api_browser_login_finish(provider: str, req: BrowserLoginBody):
+        p = provider.lower().strip()
+        try:
+            res = await browser_auth.finish_session(p, vault, custom_domain=req.custom_domain, login_url=req.login_url)
+            await ws_hub.broadcast(
+                {
+                    "type": "auth_updated",
+                    "provider": p,
+                    "count": res["count"],
+                    "summary": res["provider"],
+                    "message": res["message"],
+                }
+            )
+            return res
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/credentials/{provider}/browser-login/status")
+    async def api_browser_login_status(provider: str):
+        return browser_auth.status()
 
     @app.post("/api/credentials/kinopub/device-code")
     async def api_kinopub_device_code():
