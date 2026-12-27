@@ -1,0 +1,443 @@
+"""SQLite WAL persistent store for settings, CSV batches, tasks, and logs."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from app.config import DB_PATH, default_disk_paths
+from app.models import AppSettings, ParsedCsvRow, TaskRecord
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class PipelineDB:
+    def __init__(self, db_path: Optional[Path] = None):
+        self.db_path = Path(db_path) if db_path else DB_PATH
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._init_schema()
+            self._recover_interrupted_tasks()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS settings_kv (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS batches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT NOT NULL,
+                schema_name TEXT DEFAULT '',
+                total_rows INTEGER DEFAULT 0,
+                imported_rows INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER REFERENCES batches(id) ON DELETE SET NULL,
+                item_id TEXT NOT NULL UNIQUE,
+                certificate_number TEXT NOT NULL,
+                title TEXT NOT NULL,
+                original_title TEXT DEFAULT '',
+                year INTEGER,
+                is_series INTEGER DEFAULT 0,
+                season INTEGER,
+                episode INTEGER,
+                provider TEXT NOT NULL,
+                source_url TEXT DEFAULT '',
+                source_id TEXT DEFAULT '',
+                status_raw TEXT DEFAULT '',
+                classification TEXT DEFAULT 'ready_verified',
+                stage TEXT DEFAULT 'queued',
+                download_progress REAL DEFAULT 0.0,
+                transcode_progress REAL DEFAULT 0.0,
+                stills_progress REAL DEFAULT 0.0,
+                message TEXT DEFAULT '',
+                error TEXT DEFAULT '',
+                retries INTEGER DEFAULT 0,
+                source_path TEXT DEFAULT '',
+                disk2_path TEXT DEFAULT '',
+                disk3_dir TEXT DEFAULT '',
+                source_deleted INTEGER DEFAULT 0,
+                was_hdr INTEGER DEFAULT 0,
+                has_audio INTEGER DEFAULT 1,
+                parent_task_id INTEGER,
+                episode_meta_json TEXT DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_tasks_stage ON tasks(stage);
+            CREATE INDEX IF NOT EXISTS idx_tasks_cert ON tasks(certificate_number);
+
+            CREATE TABLE IF NOT EXISTS task_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                level TEXT DEFAULT 'INFO',
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        self._conn.commit()
+
+    def _recover_interrupted_tasks(self) -> None:
+        now = _utc_now()
+        self._conn.execute(
+            """
+            UPDATE tasks
+            SET stage = 'queued',
+                message = 'Восстановлено после перезапуска',
+                updated_at = ?
+            WHERE stage IN ('downloading', 'transcoding', 'extracting', 'cleaning')
+            """,
+            (now,),
+        )
+        self._conn.commit()
+
+    # Settings
+    def get_settings(self) -> AppSettings:
+        with self._lock:
+            row = self._conn.execute("SELECT value_json FROM settings_kv WHERE key = 'app'").fetchone()
+            if not row:
+                d1, d2, d3 = default_disk_paths()
+                settings = AppSettings(disk1_path=d1, disk2_path=d2, disk3_path=d3)
+                self.save_settings(settings)
+                return settings
+            try:
+                return AppSettings.model_validate_json(row["value_json"])
+            except Exception:
+                d1, d2, d3 = default_disk_paths()
+                return AppSettings(disk1_path=d1, disk2_path=d2, disk3_path=d3)
+
+    def save_settings(self, settings: AppSettings) -> AppSettings:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO settings_kv(key, value_json)
+                VALUES ('app', ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+                """,
+                (settings.model_dump_json(),),
+            )
+            self._conn.commit()
+            return settings
+
+    # Batches
+    def create_batch(self, filename: str, schema_name: str, total_rows: int, imported_rows: int) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO batches(filename, schema_name, total_rows, imported_rows, created_at) VALUES (?, ?, ?, ?, ?)",
+                (filename, schema_name, total_rows, imported_rows, _utc_now()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    # Row conversion
+    def _row_to_task(self, row: sqlite3.Row) -> TaskRecord:
+        try:
+            ep_meta = json.loads(row["episode_meta_json"] or "{}")
+        except ValueError:
+            ep_meta = {}
+        return TaskRecord(
+            id=int(row["id"]),
+            batch_id=row["batch_id"],
+            item_id=row["item_id"],
+            certificate_number=row["certificate_number"],
+            title=row["title"],
+            original_title=row["original_title"] or "",
+            year=row["year"],
+            is_series=bool(row["is_series"]),
+            season=row["season"],
+            episode=row["episode"],
+            provider=row["provider"],
+            source_url=row["source_url"] or "",
+            source_id=row["source_id"] or "",
+            status_raw=row["status_raw"] or "",
+            classification=row["classification"] or "ready_verified",
+            stage=row["stage"],
+            download_progress=float(row["download_progress"] or 0.0),
+            transcode_progress=float(row["transcode_progress"] or 0.0),
+            stills_progress=float(row["stills_progress"] or 0.0),
+            message=row["message"] or "",
+            error=row["error"] or "",
+            retries=int(row["retries"] or 0),
+            source_path=row["source_path"] or "",
+            disk2_path=row["disk2_path"] or "",
+            disk3_dir=row["disk3_dir"] or "",
+            source_deleted=bool(row["source_deleted"]),
+            was_hdr=bool(row["was_hdr"]),
+            has_audio=bool(row["has_audio"]),
+            parent_task_id=row["parent_task_id"],
+            episode_meta=ep_meta,
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def add_tasks_from_csv(
+        self,
+        rows: list[ParsedCsvRow],
+        batch_id: Optional[int] = None,
+        skip_already_completed: bool = True,
+    ) -> tuple[int, int]:
+        """Insert parsed rows into queue; returns (added_count, skipped_dup_count)."""
+        now = _utc_now()
+        added = 0
+        skipped = 0
+        with self._lock:
+            for r in rows:
+                stage = "skipped" if (skip_already_completed and r.already_completed) else "queued"
+                msg = "Уже готово на Дисках 2 и 3" if stage == "skipped" else "В очереди"
+                d2_p = 100.0 if r.has_disk2_video else 0.0
+                d3_p = 100.0 if r.has_disk3_stills else 0.0
+                d1_p = 100.0 if (r.has_disk1_source or stage == "skipped") else 0.0
+                try:
+                    self._conn.execute(
+                        """
+                        INSERT INTO tasks(
+                            batch_id, item_id, certificate_number, title, original_title, year,
+                            is_series, provider, source_url, source_id, status_raw, classification,
+                            stage, download_progress, transcode_progress, stills_progress,
+                            message, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            batch_id,
+                            r.item_id,
+                            r.certificate_number,
+                            r.title,
+                            r.original_title,
+                            r.year,
+                            1 if r.is_series else 0,
+                            r.provider,
+                            r.source_url,
+                            r.source_id,
+                            r.status_raw,
+                            r.classification,
+                            stage,
+                            d1_p,
+                            d2_p,
+                            d3_p,
+                            msg,
+                            now,
+                            now,
+                        ),
+                    )
+                    if stage == "skipped":
+                        skipped += 1
+                    else:
+                        added += 1
+                except sqlite3.IntegrityError:
+                    skipped += 1
+            self._conn.commit()
+        return added, skipped
+
+    def create_episode_task(
+        self,
+        parent: TaskRecord,
+        item_id: str,
+        title: str,
+        season: int,
+        episode: int,
+        episode_meta: dict[str, Any],
+    ) -> Optional[TaskRecord]:
+        now = _utc_now()
+        with self._lock:
+            existing = self._conn.execute("SELECT * FROM tasks WHERE item_id = ?", (item_id,)).fetchone()
+            if existing:
+                return self._row_to_task(existing)
+            cur = self._conn.execute(
+                """
+                INSERT INTO tasks(
+                    batch_id, item_id, certificate_number, title, original_title, year,
+                    is_series, season, episode, provider, source_url, source_id,
+                    status_raw, classification, stage, message, parent_task_id,
+                    episode_meta_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+                """,
+                (
+                    parent.batch_id,
+                    item_id,
+                    parent.certificate_number,
+                    title,
+                    parent.original_title,
+                    parent.year,
+                    season,
+                    episode,
+                    parent.provider,
+                    parent.source_url,
+                    parent.source_id,
+                    parent.status_raw,
+                    parent.classification,
+                    f"Серия S{season:02d}E{episode:02d} в очереди",
+                    parent.id,
+                    json.dumps(episode_meta, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            return self.get_task(int(cur.lastrowid))
+
+    def get_task(self, task_id: int) -> Optional[TaskRecord]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row) if row else None
+
+    def get_task_by_item_id(self, item_id: str) -> Optional[TaskRecord]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tasks WHERE item_id = ?", (item_id,)).fetchone()
+            return self._row_to_task(row) if row else None
+
+    def list_tasks(
+        self,
+        stage: str = "",
+        search: str = "",
+        limit: int = 500,
+        offset: int = 0,
+    ) -> list[TaskRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if stage and stage != "all":
+            clauses.append("stage = ?")
+            params.append(stage)
+        if search.strip():
+            like = f"%{search.strip()}%"
+            clauses.append("(item_id LIKE ? OR certificate_number LIKE ? OR title LIKE ? OR original_title LIKE ?)")
+            params.extend([like, like, like, like])
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"""
+            SELECT * FROM tasks {where}
+            ORDER BY
+                CASE stage
+                    WHEN 'downloading' THEN 0
+                    WHEN 'transcoding' THEN 1
+                    WHEN 'extracting' THEN 2
+                    WHEN 'cleaning' THEN 3
+                    WHEN 'queued' THEN 4
+                    WHEN 'failed' THEN 5
+                    WHEN 'paused' THEN 6
+                    WHEN 'completed' THEN 7
+                    WHEN 'skipped' THEN 8
+                    ELSE 9
+                END,
+                id ASC
+            LIMIT ? OFFSET ?
+        """
+        params.extend([limit, offset])
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_task(r) for r in rows]
+
+    def task_counts(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute("SELECT stage, COUNT(*) AS cnt FROM tasks GROUP BY stage").fetchall()
+            counts = {r["stage"]: int(r["cnt"]) for r in rows}
+            counts["total"] = sum(counts.values())
+            return counts
+
+    def next_queued_task(self) -> Optional[TaskRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM tasks WHERE stage = 'queued' ORDER BY id ASC LIMIT 1"
+            ).fetchone()
+            return self._row_to_task(row) if row else None
+
+    def update_task(self, task_id: int, **fields: Any) -> Optional[TaskRecord]:
+        allowed = {
+            "stage",
+            "download_progress",
+            "transcode_progress",
+            "stills_progress",
+            "message",
+            "error",
+            "retries",
+            "source_path",
+            "disk2_path",
+            "disk3_dir",
+            "source_deleted",
+            "was_hdr",
+            "has_audio",
+            "episode_meta_json",
+        }
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return self.get_task(task_id)
+        for bool_col in ("source_deleted", "was_hdr", "has_audio"):
+            if bool_col in updates:
+                updates[bool_col] = 1 if updates[bool_col] else 0
+        updates["updated_at"] = _utc_now()
+        set_sql = ", ".join(f"{k} = ?" for k in updates.keys())
+        vals = list(updates.values()) + [task_id]
+        with self._lock:
+            self._conn.execute(f"UPDATE tasks SET {set_sql} WHERE id = ?", vals)
+            self._conn.commit()
+            return self.get_task(task_id)
+
+    def add_log(self, task_id: int, message: str, level: str = "INFO") -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO task_logs(task_id, level, message, created_at) VALUES (?, ?, ?, ?)",
+                (task_id, level, message[:2000], _utc_now()),
+            )
+            self._conn.commit()
+
+    def get_logs(self, task_id: int, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, level, message, created_at FROM task_logs WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+                (task_id, limit),
+            ).fetchall()
+            return [dict(r) for r in reversed(rows)]
+
+    def retry_task(self, task_id: int) -> Optional[TaskRecord]:
+        return self.update_task(
+            task_id,
+            stage="queued",
+            error="",
+            message="Повторная постановка в очередь",
+            retries=0,
+        )
+
+    def retry_all_failed(self) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE tasks
+                SET stage = 'queued', error = '', retries = 0, message = 'Повтор в очереди', updated_at = ?
+                WHERE stage IN ('failed', 'paused')
+                """,
+                (_utc_now(),),
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+    def clear_completed(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM tasks WHERE stage IN ('completed', 'skipped')")
+            self._conn.commit()
+            return cur.rowcount
+
+    def delete_task(self, task_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            self._conn.commit()
+            return cur.rowcount > 0

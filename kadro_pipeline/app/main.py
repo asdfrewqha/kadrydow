@@ -1,0 +1,428 @@
+"""FastAPI server, REST API, WebSocket live progress hub, and static SPA mount."""
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.config import (
+    STATIC_DIR,
+    WORKSPACE_ROOT,
+    BinaryResolver,
+    browse_directory,
+    get_disk_usage,
+    list_system_roots,
+    sanitize_filename,
+)
+from app.csv_parser import parse_csv_bytes, parse_csv_file
+from app.db import PipelineDB
+from app.media.installer import install_portable_ffmpeg
+from app.models import (
+    BrowserCookieImportRequest,
+    CredentialSaveRequest,
+    MkdirRequest,
+    SettingsUpdate,
+)
+from app.network import check_network_status, fetch_external_ip_info
+from app.providers.kinopub import KinopubProvider
+from app.security import CredentialVault, import_cookies_from_browser, normalize_cookie_input
+from app.worker import PipelineWorker
+
+
+class WebSocketHub:
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._clients.add(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self._clients.discard(ws)
+
+    async def broadcast(self, payload: dict[str, Any]) -> None:
+        if not self._clients:
+            return
+        dead: list[WebSocket] = []
+        raw = json.dumps(payload, ensure_ascii=False)
+        for ws in list(self._clients):
+            try:
+                await ws.send_text(raw)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._clients.discard(ws)
+
+
+def _git_version_info() -> dict[str, str]:
+    def _git(*args: str) -> str:
+        try:
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=str(WORKSPACE_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            return proc.stdout.strip() if proc.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    branch = _git("rev-parse", "--abbrev-ref", "HEAD")
+    sha = _git("rev-parse", "--short", "HEAD")
+    tag = _git("describe", "--tags", "--abbrev=0")
+    return {"branch": branch or "unknown", "commit": sha or "unknown", "tag": tag or "dev"}
+
+
+def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None) -> FastAPI:
+    ws_hub = WebSocketHub()
+    db = PipelineDB(db_path=db_path)
+    vault = CredentialVault(vault_dir=vault_dir)
+    worker = PipelineWorker(db=db, vault=vault, broadcast_cb=ws_hub.broadcast)
+    ffmpeg_install_state: dict[str, Any] = {"busy": False, "percent": 0.0, "message": "", "error": ""}
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        await worker.pause()
+        db.close()
+
+    app = FastAPI(title="KadroPipeline", version="1.0.0", lifespan=lifespan)
+    app.state.db = db
+    app.state.vault = vault
+    app.state.worker = worker
+
+    # System & FFmpeg
+    @app.get("/api/system/status")
+    async def system_status():
+        settings = db.get_settings()
+        resolver = BinaryResolver(settings)
+        return {
+            "binaries": resolver.status_dict(),
+            "disks": {
+                "disk1": get_disk_usage(settings.disk1_path),
+                "disk2": get_disk_usage(settings.disk2_path),
+                "disk3": get_disk_usage(settings.disk3_path),
+            },
+            "queue": worker.state_dict(),
+            "vault_backend": vault.backend_name,
+            "git_version": _git_version_info(),
+            "ffmpeg_install": ffmpeg_install_state,
+        }
+
+    @app.post("/api/system/install-ffmpeg")
+    async def api_install_ffmpeg():
+        if ffmpeg_install_state["busy"]:
+            return {"ok": True, "already_running": True}
+        ffmpeg_install_state.update(busy=True, percent=1.0, message="Подготовка...", error="")
+        loop = asyncio.get_running_loop()
+
+        def _cb(msg: str, pct: float) -> None:
+            ffmpeg_install_state.update(message=msg, percent=round(pct, 1))
+            asyncio.run_coroutine_threadsafe(
+                ws_hub.broadcast({"type": "ffmpeg_install", "state": dict(ffmpeg_install_state)}),
+                loop,
+            )
+
+        async def _runner() -> None:
+            try:
+                await asyncio.to_thread(install_portable_ffmpeg, _cb)
+                ffmpeg_install_state.update(busy=False, percent=100.0, message="FFmpeg установлен!", error="")
+            except Exception as exc:
+                ffmpeg_install_state.update(busy=False, error=str(exc), message=f"Ошибка: {exc}")
+            await ws_hub.broadcast({"type": "ffmpeg_install", "state": dict(ffmpeg_install_state)})
+
+        asyncio.create_task(_runner())
+        return {"ok": True}
+
+    # Network / VPN
+    @app.get("/api/network/vpn")
+    async def api_vpn_status():
+        return (await check_network_status(db.get_settings())).model_dump()
+
+    @app.post("/api/network/remember-home-ip")
+    async def api_remember_home_ip():
+        info = await fetch_external_ip_info()
+        ip = info.get("ip") or ""
+        if not ip:
+            raise HTTPException(status_code=503, detail="Не удалось определить текущий внешний IP")
+        settings = db.get_settings()
+        settings.vpn_home_ip = ip
+        db.save_settings(settings)
+        return {"home_ip": ip, "settings": settings.model_dump()}
+
+    # Filesystem picker
+    @app.get("/api/fs/roots")
+    async def api_fs_roots():
+        return {"roots": list_system_roots()}
+
+    @app.get("/api/fs/browse")
+    async def api_fs_browse(path: str = Query(default="")):
+        try:
+            return browse_directory(path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/fs/mkdir")
+    async def api_fs_mkdir(req: MkdirRequest):
+        base = Path(req.path).expanduser().resolve()
+        if not base.is_dir():
+            raise HTTPException(status_code=400, detail="Родительская папка не найдена")
+        folder_name = sanitize_filename(req.name)
+        new_dir = base / folder_name
+        try:
+            new_dir.mkdir(parents=True, exist_ok=True)
+            return {"path": str(new_dir), "name": new_dir.name}
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Не удалось создать папку: {exc}")
+
+    # Settings
+    @app.get("/api/settings")
+    async def api_get_settings():
+        return db.get_settings().model_dump()
+
+    @app.put("/api/settings")
+    async def api_update_settings(patch: SettingsUpdate):
+        current = db.get_settings()
+        updated_data = current.model_dump()
+        for k, v in patch.model_dump(exclude_none=True).items():
+            updated_data[k] = v
+        updated = current.__class__.model_validate(updated_data)
+        db.save_settings(updated)
+        return updated.model_dump()
+
+    # Credentials & Cookies
+    @app.get("/api/credentials")
+    async def api_list_credentials():
+        return {"providers": vault.all_summaries(), "backend": vault.backend_name}
+
+    @app.post("/api/credentials/{provider}")
+    async def api_save_credentials(provider: str, req: CredentialSaveRequest):
+        p = provider.lower().strip()
+        current = vault.get(p)
+        if req.username:
+            current["username"] = req.username.strip()
+        if req.password:
+            current["password"] = req.password
+        if req.api_token:
+            current["api_token"] = req.api_token.strip()
+        if req.refresh_token:
+            current["refresh_token"] = req.refresh_token.strip()
+        if req.cookies_raw.strip():
+            domain_hint = {"kinopub": "kino.watch", "rutracker": "rutracker.org", "kinogo": "kinogo1.biz"}.get(p, "")
+            norm = normalize_cookie_input(req.cookies_raw, default_domain=domain_hint)
+            if not norm:
+                raise HTTPException(status_code=400, detail="Не удалось распознать формат cookies (поддерживаются Netscape cookies.txt, JSON и строка Cookie:).")
+            current["cookies_netscape"] = norm
+        if req.extra:
+            current.update(req.extra)
+        vault.set(p, current)
+        return vault.summary(p)
+
+    @app.post("/api/credentials/{provider}/browser-cookies")
+    async def api_import_browser_cookies(provider: str, req: BrowserCookieImportRequest):
+        p = provider.lower().strip()
+        try:
+            netscape_text, count = await asyncio.to_thread(
+                import_cookies_from_browser, req.browser, p, req.domain_filter
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        vault.update(p, cookies_netscape=netscape_text)
+        return {"ok": True, "count": count, "provider": vault.summary(p)}
+
+    @app.post("/api/credentials/kinopub/device-code")
+    async def api_kinopub_device_code():
+        cfg = db.get_settings()
+        prov = KinopubProvider(cfg, vault, BinaryResolver(cfg))
+        try:
+            return await prov.request_device_code()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Не удалось получить код Kinopub: {exc}")
+
+    @app.post("/api/credentials/kinopub/device-poll")
+    async def api_kinopub_device_poll():
+        cfg = db.get_settings()
+        prov = KinopubProvider(cfg, vault, BinaryResolver(cfg))
+        try:
+            return await prov.poll_device_token()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/credentials/{provider}")
+    async def api_delete_credentials(provider: str):
+        vault.delete(provider)
+        return {"ok": True, "provider": vault.summary(provider)}
+
+    # CSV workspace files, preview, and import
+    @app.get("/api/csv/workspace-files")
+    async def api_csv_workspace_files():
+        files = []
+        for p in sorted(WORKSPACE_ROOT.glob("*.csv")):
+            try:
+                files.append({"name": p.name, "size_kb": round(p.stat().st_size / 1024, 1)})
+            except OSError:
+                continue
+        return {"files": files}
+
+    @app.post("/api/csv/preview")
+    async def api_csv_preview(
+        file: Optional[UploadFile] = File(default=None),
+        workspace_file: Optional[str] = Form(default=None),
+    ):
+        cfg = db.get_settings()
+        if file is not None:
+            raw = await file.read()
+            preview, _ = parse_csv_bytes(raw, filename=file.filename or "upload.csv", settings=cfg)
+            return preview.model_dump()
+        if workspace_file:
+            target = (WORKSPACE_ROOT / Path(workspace_file).name).resolve()
+            if not target.is_file() or target.parent != WORKSPACE_ROOT.resolve():
+                raise HTTPException(status_code=404, detail="CSV файл не найден")
+            preview, _ = parse_csv_file(target, settings=cfg)
+            return preview.model_dump()
+        raise HTTPException(status_code=400, detail="Передайте файл CSV или имя файла из рабочей папки")
+
+    @app.post("/api/csv/import")
+    async def api_csv_import(
+        file: Optional[UploadFile] = File(default=None),
+        workspace_file: Optional[str] = Form(default=None),
+        include_needs_check: bool = Form(default=True),
+        skip_already_completed: bool = Form(default=True),
+    ):
+        cfg = db.get_settings()
+        if file is not None:
+            raw = await file.read()
+            fname = file.filename or "upload.csv"
+            preview, rows = parse_csv_bytes(raw, filename=fname, settings=cfg)
+        elif workspace_file:
+            target = (WORKSPACE_ROOT / Path(workspace_file).name).resolve()
+            if not target.is_file() or target.parent != WORKSPACE_ROOT.resolve():
+                raise HTTPException(status_code=404, detail="CSV файл не найден")
+            fname = target.name
+            preview, rows = parse_csv_file(target, settings=cfg)
+        else:
+            raise HTTPException(status_code=400, detail="Не указан CSV файл для импорта")
+
+        allowed = {"ready_verified"}
+        if include_needs_check:
+            allowed.add("ready_needs_check")
+        selected = [r for r in rows if r.classification in allowed]
+        batch_id = db.create_batch(fname, preview.detected_schema, preview.total_rows, len(selected))
+        added, skipped = db.add_tasks_from_csv(selected, batch_id=batch_id, skip_already_completed=skip_already_completed)
+        await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
+        return {
+            "ok": True,
+            "batch_id": batch_id,
+            "filename": fname,
+            "added": added,
+            "skipped": skipped,
+            "counts": db.task_counts(),
+            "preview_counts": preview.counts,
+        }
+
+    # Tasks & Queue controls
+    @app.get("/api/tasks")
+    async def api_list_tasks(
+        stage: str = Query(default="all"),
+        search: str = Query(default=""),
+        limit: int = Query(default=500, ge=1, le=2000),
+        offset: int = Query(default=0, ge=0),
+    ):
+        tasks = db.list_tasks(stage=stage, search=search, limit=limit, offset=offset)
+        return {
+            "tasks": [t.model_dump() for t in tasks],
+            "counts": db.task_counts(),
+            "queue": worker.state_dict(),
+        }
+
+    @app.get("/api/tasks/{task_id}/logs")
+    async def api_task_logs(task_id: int):
+        task = db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="Задача не найдена")
+        return {"task": task.model_dump(), "logs": db.get_logs(task_id)}
+
+    @app.post("/api/tasks/{task_id}/retry")
+    async def api_retry_task(task_id: int):
+        task = db.retry_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="Задача не найдена")
+        await ws_hub.broadcast({"type": "task_updated", "task": task.model_dump()})
+        await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
+        return task.model_dump()
+
+    @app.post("/api/tasks/{task_id}/skip")
+    async def api_skip_task(task_id: int):
+        task = db.update_task(task_id, stage="skipped", message="Пропущено вручную")
+        if not task:
+            raise HTTPException(status_code=404, detail="Задача не найдена")
+        await ws_hub.broadcast({"type": "task_updated", "task": task.model_dump()})
+        await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
+        return task.model_dump()
+
+    @app.delete("/api/tasks/{task_id}")
+    async def api_delete_task(task_id: int):
+        ok = db.delete_task(task_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Задача не найдена")
+        await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
+        return {"ok": True}
+
+    @app.post("/api/queue/start")
+    async def api_queue_start():
+        await worker.start()
+        return {"ok": True, "queue": worker.state_dict()}
+
+    @app.post("/api/queue/pause")
+    async def api_queue_pause():
+        await worker.pause()
+        return {"ok": True, "queue": worker.state_dict()}
+
+    @app.post("/api/queue/retry-failed")
+    async def api_queue_retry_failed():
+        count = db.retry_all_failed()
+        await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
+        return {"ok": True, "retried": count, "counts": db.task_counts()}
+
+    @app.post("/api/queue/clear-completed")
+    async def api_queue_clear_completed():
+        count = db.clear_completed()
+        await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
+        return {"ok": True, "removed": count, "counts": db.task_counts()}
+
+    # WebSocket live updates
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket):
+        await ws_hub.connect(ws)
+        try:
+            await ws.send_text(json.dumps({"type": "queue_state", "state": worker.state_dict()}, ensure_ascii=False))
+            while True:
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            ws_hub.disconnect(ws)
+        except Exception:
+            ws_hub.disconnect(ws)
+
+    # Static SPA
+    if STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/")
+    async def index():
+        index_file = STATIC_DIR / "index.html"
+        if index_file.is_file():
+            return FileResponse(str(index_file))
+        return JSONResponse({"status": "KadroPipeline API running"})
+
+    return app
+
+
+app = create_app()
