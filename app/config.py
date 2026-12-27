@@ -1,6 +1,7 @@
-"""Cross-platform paths, filesystem browser, and media binary resolution."""
+"""Cross-platform paths, filesystem browser, and media/torrent binary resolution."""
 from __future__ import annotations
 
+import importlib.util
 import os
 import platform
 import shutil
@@ -12,15 +13,16 @@ from typing import Any, Optional
 from app.models import AppSettings
 
 APP_ROOT = Path(__file__).resolve().parent.parent
-WORKSPACE_ROOT = APP_ROOT.parent
 DATA_DIR = APP_ROOT / "data"
 BIN_DIR = APP_ROOT / "bin"
 LOGS_DIR = APP_ROOT / "logs"
 TMP_DIR = APP_ROOT / "tmp"
 STATIC_DIR = APP_ROOT / "static"
+PRESETS_CSV_DIR = APP_ROOT / "presets" / "csv"
+USER_CSV_DIR = DATA_DIR / "csv_library"
 DB_PATH = DATA_DIR / "pipeline.db"
 
-for _d in (DATA_DIR, BIN_DIR, LOGS_DIR, TMP_DIR):
+for _d in (DATA_DIR, BIN_DIR, LOGS_DIR, TMP_DIR, USER_CSV_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 
@@ -32,12 +34,12 @@ def is_macos() -> bool:
     return sys.platform == "darwin"
 
 
-def is_macos_arm64() -> bool:
-    return is_macos() and platform.machine().lower() in ("arm64", "aarch64")
-
-
 def exe_name(name: str) -> str:
     return f"{name}.exe" if is_windows() and not name.lower().endswith(".exe") else name
+
+
+def has_libtorrent() -> bool:
+    return importlib.util.find_spec("libtorrent") is not None
 
 
 def default_disk_paths() -> tuple[str, str, str]:
@@ -98,7 +100,7 @@ def list_system_roots() -> list[dict[str, Any]]:
         home = Path.home()
         if home not in roots:
             roots.append(home)
-        roots.append(WORKSPACE_ROOT)
+        roots.append(APP_ROOT)
     else:
         for base in (Path("/mnt"), Path("/media"), Path("/run/media")):
             if base.is_dir():
@@ -106,7 +108,7 @@ def list_system_roots() -> list[dict[str, Any]]:
                     if child.is_dir():
                         roots.append(child)
         roots.append(Path.home())
-        roots.append(WORKSPACE_ROOT)
+        roots.append(APP_ROOT)
 
     seen: set[str] = set()
     result: list[dict[str, Any]] = []
@@ -174,8 +176,21 @@ def sanitize_filename(raw: str, max_len: int = 120) -> str:
     return cleaned[:max_len]
 
 
+def _static_ffmpeg_paths() -> tuple[Optional[Path], Optional[Path]]:
+    """Optional fallback to the `static-ffmpeg` Python package if already downloaded."""
+    if importlib.util.find_spec("static_ffmpeg") is None:
+        return None, None
+    try:
+        import static_ffmpeg.run as srun  # type: ignore
+
+        ff, fp = srun.get_or_fetch_platform_executables_else_raise()
+        return Path(ff), Path(fp)
+    except Exception:
+        return None, None
+
+
 class BinaryResolver:
-    """Resolves ffmpeg, ffprobe, and aria2c across bundled, sibling Kadroteka, and system paths."""
+    """Resolves ffmpeg, ffprobe, and aria2c across bundled ./bin, system PATH, and static_ffmpeg."""
 
     def __init__(self, settings: Optional[AppSettings] = None):
         self.settings = settings or AppSettings()
@@ -189,19 +204,15 @@ class BinaryResolver:
             ep = Path(explicit.strip()).expanduser()
             candidates.append(ep / binary if ep.is_dir() else ep)
 
-        # 1. Bundled portable binaries inside kadro_pipeline/bin/
+        # 1. Bundled portable binaries inside ./bin/
         candidates.append(BIN_DIR / binary)
 
-        # 2. Sibling Kadroteka runtime media (macOS arm64)
-        if is_macos_arm64() and name in ("ffmpeg", "ffprobe"):
-            candidates.append(WORKSPACE_ROOT / "Kadroteka" / "Runtime" / "media" / name)
-
-        # 3. System PATH
+        # 2. System PATH
         found = shutil.which(name)
         if found:
             candidates.append(Path(found))
 
-        # 4. Common platform-specific installation directories
+        # 3. Common platform-specific installation directories
         if is_windows():
             local_app = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
             candidates.extend(
@@ -214,6 +225,8 @@ class BinaryResolver:
             winget_pkgs = local_app / "Microsoft" / "WinGet" / "Packages"
             if winget_pkgs.is_dir():
                 for match in winget_pkgs.glob(f"*FFmpeg*/**/bin/{binary}"):
+                    candidates.append(match)
+                for match in winget_pkgs.glob(f"*aria2*/**/{binary}"):
                     candidates.append(match)
         elif is_macos():
             candidates.extend(
@@ -232,13 +245,18 @@ class BinaryResolver:
             )
         return candidates
 
-    def resolve(self, name: str) -> Optional[Path]:
+    def resolve(self, name: str, allow_static_fetch: bool = False) -> Optional[Path]:
         for path in self._candidate_paths(name):
             try:
                 if path.is_file():
                     return path.resolve()
             except OSError:
                 continue
+        if allow_static_fetch and name in ("ffmpeg", "ffprobe"):
+            ff, fp = _static_ffmpeg_paths()
+            chosen = ff if name == "ffmpeg" else fp
+            if chosen and chosen.is_file():
+                return chosen.resolve()
         return None
 
     @property
@@ -258,12 +276,12 @@ class BinaryResolver:
         fp = self.ffprobe
         if not ff or not fp:
             raise RuntimeError(
-                "FFmpeg/FFprobe не найдены. Нажмите «Установить FFmpeg» в шапке или укажите путь в настройках."
+                "FFmpeg/FFprobe не найдены. Нажмите «Установить компоненты» в шапке или запустите установщик."
             )
         return ff, fp
 
     def subprocess_env(self) -> dict[str, str]:
-        """Return environment with binary parent dirs and macOS dylib paths prepended."""
+        """Return environment with binary parent dirs prepended."""
         env = os.environ.copy()
         extra_paths: list[str] = []
         for tool in (self.ffmpeg, self.ffprobe, self.aria2c):
@@ -273,10 +291,6 @@ class BinaryResolver:
                     extra_paths.append(pdir)
         if extra_paths:
             env["PATH"] = os.pathsep.join(extra_paths) + os.pathsep + env.get("PATH", "")
-            if is_macos():
-                env["DYLD_LIBRARY_PATH"] = (
-                    os.pathsep.join(extra_paths) + os.pathsep + env.get("DYLD_LIBRARY_PATH", "")
-                )
         env["PYTHONUTF8"] = "1"
         return env
 
@@ -284,12 +298,16 @@ class BinaryResolver:
         ff = self.ffmpeg
         fp = self.ffprobe
         a2 = self.aria2c
+        lt_ok = has_libtorrent()
         return {
             "ffmpeg": str(ff) if ff else "",
             "ffprobe": str(fp) if fp else "",
             "aria2c": str(a2) if a2 else "",
             "ffmpeg_ok": bool(ff and fp),
             "aria2c_ok": bool(a2),
+            "libtorrent_ok": lt_ok,
+            "torrent_ready": bool(a2 or lt_ok),
+            "all_ready": bool(ff and fp and (a2 or lt_ok)),
             "platform": sys.platform,
             "machine": platform.machine(),
         }
