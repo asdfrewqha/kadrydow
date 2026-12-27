@@ -17,6 +17,7 @@ from app.providers.base import (
     ResolvedMediaItem,
 )
 from app.providers.web_hls import WebHlsProvider, download_direct_http
+from app.security import cookies_netscape_to_dict, httpx_jar_to_netscape
 
 # Official Kinopub OAuth public device client credentials (user pairs own account via device code)
 DEFAULT_CLIENT_ID = "xbmc"
@@ -172,10 +173,93 @@ class KinopubProvider(DownloadProvider):
             resp.raise_for_status()
             return resp.json()
 
+    async def login_with_password(self, username: str, password: str, login_url: str = "") -> dict[str, Any]:
+        """Try Kinopub OAuth2 password grant, falling back to kino.watch CSRF web form login."""
+        api = self.settings.kinopub_api_url.rstrip("/")
+        web_login = (login_url or "https://kino.watch/user/login").strip()
+
+        # 1. Try OAuth2 password grant
+        try:
+            async with httpx.AsyncClient(trust_env=True, timeout=15.0) as client:
+                resp = await client.post(
+                    f"{api}/oauth2/token",
+                    data={
+                        "grant_type": "password",
+                        "client_id": DEFAULT_CLIENT_ID,
+                        "client_secret": DEFAULT_CLIENT_SECRET,
+                        "username": username,
+                        "password": password,
+                    },
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if data.get("access_token"):
+                        self.vault.update(
+                            "kinopub",
+                            username=username,
+                            password=password,
+                            api_token=data["access_token"],
+                            refresh_token=data.get("refresh_token", ""),
+                        )
+                        return {"ok": True, "mode": "api_token", "message": "Вход в Kinopub выполнен (API-токен получен)!"}
+        except Exception:
+            pass
+
+        # 2. Fallback: kino.watch CSRF web form login
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+        }
+        async with httpx.AsyncClient(follow_redirects=True, timeout=20.0, trust_env=True, headers=headers) as client:
+            init = await client.get(web_login)
+            low = init.text.lower()
+            if any(m in low for m in ("cf-turnstile", "g-recaptcha", "hcaptcha", "verify you are human")):
+                raise ProviderAuthError(
+                    "Kinopub защищён капчей. Используйте «Привязку устройства по коду» или «🌐 Открыть окно входа»."
+                )
+            csrf_match = re.search(
+                r'name=["\'](_csrf(?:-frontend)?)["\'][^>]*value=["\']([^"\']+)["\']',
+                init.text,
+                re.IGNORECASE,
+            )
+            form_data: dict[str, str] = {
+                "LoginForm[login]": username,
+                "LoginForm[password]": password,
+                "LoginForm[rememberMe]": "1",
+            }
+            if csrf_match:
+                form_data[csrf_match.group(1)] = csrf_match.group(2)
+
+            await client.post(web_login, data=form_data, headers={"Referer": web_login})
+            netscape_text, count = httpx_jar_to_netscape(client.cookies.jar, "kino")
+            ck_dict = cookies_netscape_to_dict(netscape_text)
+            if not any(k in ck_dict for k in ("_identity", "_identity-frontend")):
+                raise ProviderAuthError(
+                    "Kinopub не принял логин/пароль. Рекомендуется «Привязка устройства по коду» или «🌐 Открыть окно входа»."
+                )
+            self.vault.update(
+                "kinopub",
+                username=username,
+                password=password,
+                login_url=web_login,
+                cookies_netscape=netscape_text,
+            )
+            return {
+                "ok": True,
+                "mode": "cookies",
+                "cookie_count": count,
+                "message": f"Вход на kino.watch выполнен! Сохранено cookies: {count} шт.",
+            }
+
     async def resolve(self, task: TaskRecord) -> list[ResolvedMediaItem]:
         creds = self.vault.get("kinopub")
+        if not creds.get("api_token") and not creds.get("cookies_netscape"):
+            if creds.get("username") and creds.get("password"):
+                await self.login_with_password(creds["username"], creds["password"])
+                creds = self.vault.get("kinopub")
         if not creds.get("api_token") and creds.get("cookies_netscape"):
-            # Fallback to browser-cookie web/HLS extraction when only cookies were supplied
             return await WebHlsProvider(self.settings, self.vault, self.resolver).resolve(task)
 
         kp_id = _extract_item_id(task)

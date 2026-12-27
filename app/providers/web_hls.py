@@ -5,7 +5,7 @@ import re
 import threading
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlencode, urljoin, urlparse
 
 import httpx
 
@@ -17,7 +17,7 @@ from app.providers.base import (
     ProviderError,
     ResolvedMediaItem,
 )
-from app.security import cookies_netscape_to_dict
+from app.security import cookies_netscape_to_dict, httpx_jar_to_netscape
 
 CAPTCHA_MARKERS = ("cf-mitigated", "cf-turnstile", "g-recaptcha", "hcaptcha", "verify you are human")
 DRM_MARKERS = ("com.widevine.alpha", "com.microsoft.playready", "sample-aes", "ext-x-key:method=sample-aes")
@@ -109,6 +109,71 @@ def download_direct_http(
 
 class WebHlsProvider(DownloadProvider):
     name = "generic"
+
+    async def login_with_password(
+        self,
+        site_url: str,
+        username: str,
+        password: str,
+        vault_key: str = "kinogo",
+    ) -> dict[str, Any]:
+        """Log in via standard DLE / HTML login form and verify returned session cookies."""
+        url = (site_url or "").strip()
+        if not url.startswith("http"):
+            raise ProviderAuthError("Укажите корректный адрес сайта (https://...).")
+        host = urlparse(url).netloc.lower()
+        base_dom = ".".join(host.split(".")[-2:]) if host.count(".") >= 1 else host
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+        }
+        async with httpx.AsyncClient(follow_redirects=True, timeout=20.0, trust_env=True, headers=headers) as client:
+            init = await client.get(url)
+            _check_captcha_or_drm(init.text, {k.lower(): v for k, v in init.headers.items()})
+            initial_keys = {c.name for c in client.cookies.jar}
+            charset = "cp1251" if "windows-1251" in init.text[:1500].lower() else "utf-8"
+
+            encoded = urlencode(
+                {
+                    "login_name": username,
+                    "login_password": password,
+                    "login": "submit",
+                },
+                encoding=charset,
+                errors="replace",
+            ).encode("ascii")
+
+            resp = await client.post(
+                url,
+                content=encoded,
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": url},
+            )
+            _check_captcha_or_drm(resp.text, {k.lower(): v for k, v in resp.headers.items()})
+
+            netscape_text, count = httpx_jar_to_netscape(client.cookies.jar, base_dom)
+            ck_dict = cookies_netscape_to_dict(netscape_text)
+            new_keys = set(ck_dict.keys()) - initial_keys
+            dle_ok = bool(ck_dict.get("dle_user_id") and ck_dict.get("dle_password"))
+            if not dle_ok and not new_keys:
+                raise ProviderAuthError(
+                    "Не удалось подтвердить вход по логину/паролю на этом сайте. "
+                    "Используйте кнопку «🌐 Открыть окно входа» выше."
+                )
+
+            self.vault.update(
+                vault_key,
+                username=username,
+                password=password,
+                login_url=url,
+                cookies_netscape=netscape_text,
+            )
+            return {
+                "ok": True,
+                "cookie_count": count,
+                "message": f"Вход выполнен! Сохранено cookies: {count} шт.",
+            }
 
     def _vault_key(self, task_provider: str, url: str) -> str:
         if task_provider in ("kinogo", "kinopub", "rutracker"):
@@ -277,6 +342,11 @@ class WebHlsProvider(DownloadProvider):
             opts["ffmpeg_location"] = str(self.resolver.ffmpeg.parent)
         if ck_path:
             opts["cookiefile"] = str(ck_path)
+        else:
+            creds = self.vault.get(vkey)
+            if creds.get("username") and creds.get("password"):
+                opts["username"] = creds["username"]
+                opts["password"] = creds["password"]
         if extra_headers:
             opts["http_headers"] = extra_headers
 
