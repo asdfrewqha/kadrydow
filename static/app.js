@@ -845,6 +845,22 @@ function bindEvents() {
     await api("/api/queue/clear-completed", { method: "POST" });
     await loadTasks();
   });
+  $("uploadTorrentsBtn").addEventListener("click", () => $("torrentFilesInput").click());
+  $("torrentFilesInput").addEventListener("change", async () => {
+    const files = $("torrentFilesInput").files;
+    if (!files || !files.length) return;
+    const fd = new FormData();
+    for (const f of files) fd.append("files", f);
+    try {
+      const res = await api("/api/torrents/upload", { method: "POST", body: fd });
+      showAlert(`Загружено .torrent: ${res.saved.length} шт. Возвращено в очередь из ошибок: ${res.requeued}.`);
+      await loadTasks();
+    } catch (err) {
+      showAlert(`Ошибка загрузки .torrent: ${err.message}`);
+    } finally {
+      $("torrentFilesInput").value = "";
+    }
+  });
 
   document.querySelectorAll("[data-pick]").forEach((btn) =>
     btn.addEventListener("click", () => openFolderPicker(btn.dataset.pick))
