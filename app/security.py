@@ -1,4 +1,4 @@
-"""Encrypted credential & cookie storage (OS keyring + Fernet fallback) and browser cookie importer."""
+"""Encrypted credential & cookie storage (OS keyring + Fernet fallback) and cookie conversion helpers."""
 from __future__ import annotations
 
 import json
@@ -31,17 +31,12 @@ PROVIDER_LOGIN_URLS: dict[str, str] = {
 }
 
 
-def _netscape_header() -> str:
-    return "# Netscape HTTP Cookie File\n# Stored securely by KadroPipeline\n\n"
-
-
 def normalize_cookie_input(raw_text: str, default_domain: str = "") -> str:
-    """Accept Netscape cookies.txt text or raw 'Cookie: a=b; c=d' header and return Netscape format."""
+    """Accept Netscape cookies.txt text, JSON export, or raw 'Cookie: a=b; c=d' header and return Netscape format."""
     text = (raw_text or "").strip()
     if not text:
         return ""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    # Already Netscape format?
     if any("\t" in ln and not ln.startswith("#") for ln in lines):
         out_lines = ["# Netscape HTTP Cookie File"]
         for ln in lines:
@@ -55,7 +50,6 @@ def normalize_cookie_input(raw_text: str, default_domain: str = "") -> str:
                     out_lines.append(ln)
         return "\n".join(out_lines) + "\n"
 
-    # JSON cookies export (e.g., Cookie-Editor extension)
     if text.startswith("[") and text.endswith("]"):
         try:
             items = json.loads(text)
@@ -68,7 +62,7 @@ def normalize_cookie_input(raw_text: str, default_domain: str = "") -> str:
                     include_sub = "TRUE" if domain.startswith(".") else "FALSE"
                     path = str(c.get("path") or "/")
                     secure = "TRUE" if c.get("secure") else "FALSE"
-                    expiry = int(c.get("expirationDate") or c.get("expires") or 0)
+                    expiry = int(float(c.get("expirationDate") or c.get("expires") or 0))
                     name = str(c.get("name") or "")
                     value = str(c.get("value") or "")
                     if name:
@@ -77,7 +71,6 @@ def normalize_cookie_input(raw_text: str, default_domain: str = "") -> str:
         except (ValueError, TypeError):
             pass
 
-    # Header string fallback: "Cookie: k1=v1; k2=v2"
     header = text
     if header.lower().startswith("cookie:"):
         header = header[7:].strip()
@@ -119,6 +112,28 @@ def cookies_netscape_to_dict(netscape_text: str, domain_hint: str = "") -> dict[
     return cookies
 
 
+def httpx_jar_to_netscape(jar: Any, domain_filter: str = "") -> tuple[str, int]:
+    """Convert an http.cookiejar.CookieJar (e.g. httpx client.cookies.jar) to Netscape format safely."""
+    flt = domain_filter.lower().strip()
+    lines = ["# Netscape HTTP Cookie File"]
+    count = 0
+    for cookie in jar:
+        domain = str(getattr(cookie, "domain", "") or "")
+        if flt and flt not in domain.lower():
+            continue
+        include_sub = "TRUE" if domain.startswith(".") else "FALSE"
+        path = str(getattr(cookie, "path", "/") or "/")
+        secure = "TRUE" if getattr(cookie, "secure", False) else "FALSE"
+        expires_raw = getattr(cookie, "expires", 0)
+        expires = int(expires_raw) if expires_raw else 0
+        name = str(getattr(cookie, "name", "") or "")
+        value = str(getattr(cookie, "value", "") or "")
+        if name:
+            lines.append(f"{domain}\t{include_sub}\t{path}\t{secure}\t{expires}\t{name}\t{value}")
+            count += 1
+    return "\n".join(lines) + "\n", count
+
+
 class CredentialVault:
     """Thread-safe encrypted vault backed by OS keyring with automatic Fernet fallback."""
 
@@ -134,13 +149,11 @@ class CredentialVault:
     def _detect_keyring(self) -> str:
         try:
             import keyring
-            from keyring.errors import KeyringError
 
             backend = keyring.get_keyring()
             mod_name = type(backend).__module__.lower()
             if "fail" in mod_name or "null" in mod_name:
                 return "fernet_file"
-            # Quick smoke read without modifying secrets
             keyring.get_password(SERVICE_NAME, "__probe__")
             return "keyring"
         except Exception:
@@ -248,19 +261,22 @@ class CredentialVault:
             for ln in cookies_text.splitlines()
             if ln.strip() and (ln.startswith("#HttpOnly_") or not ln.startswith("#"))
         )
+        has_token = bool(data.get("api_token"))
+        has_user = bool(data.get("username"))
+        has_pass = bool(data.get("password"))
+        has_active_session = has_token or cookie_count > 0
         return {
             "provider": provider,
-            "login_url": PROVIDER_LOGIN_URLS.get(provider, ""),
-            "has_username": bool(data.get("username")),
+            "login_url": data.get("login_url") or PROVIDER_LOGIN_URLS.get(provider, ""),
+            "has_username": has_user,
             "username": data.get("username") or "",
-            "has_password": bool(data.get("password")),
-            "has_api_token": bool(data.get("api_token")),
+            "has_password": has_pass,
+            "has_api_token": has_token,
             "has_cookies": cookie_count > 0,
             "cookie_count": cookie_count,
+            "has_active_session": has_active_session,
             "backend": self._backend,
-            "configured": bool(
-                data.get("api_token") or data.get("username") or cookie_count > 0
-            ),
+            "configured": has_active_session or (has_user and has_pass),
         }
 
     def all_summaries(self) -> list[dict[str, Any]]:
@@ -293,7 +309,7 @@ def import_cookies_from_browser(
     provider: str,
     domain_filter: str = "",
 ) -> tuple[str, int]:
-    """Extract cookies from a local browser using yt_dlp's sanctioned cookie reader."""
+    """Extract cookies from a local browser using yt_dlp's cookie reader."""
     try:
         from yt_dlp.cookies import extract_cookies_from_browser
     except ImportError as exc:
@@ -303,8 +319,15 @@ def import_cookies_from_browser(
         jar = extract_cookies_from_browser(browser_name=browser)
     except Exception as exc:
         msg = str(exc)
+        low = msg.lower()
+        if any(tok in low for tok in ("could not copy", "cookie database", "dpapi", "app-bound", "decrypt", "permission denied")):
+            raise RuntimeError(
+                f"Браузер {browser} заблокировал базу cookies или использует шифрование App-Bound. "
+                "Используйте кнопку «🌐 Открыть окно входа» выше (закрывать ваш Chrome не нужно!) "
+                "или загрузите файл cookies.txt."
+            ) from exc
         raise RuntimeError(
-            f"Не удалось прочитать cookies из {browser}. Закройте браузер или используйте импорт cookies.txt. ({msg})"
+            f"Не удалось прочитать cookies из {browser}. Попробуйте «🌐 Открыть окно входа» или импорт cookies.txt. ({msg})"
         ) from exc
 
     filters: tuple[str, ...]
@@ -329,6 +352,6 @@ def import_cookies_from_browser(
     if count == 0:
         raise RuntimeError(
             f"В браузере {browser} не найдено cookies для площадки «{provider}». "
-            "Откройте сайт, войдите в аккаунт и повторите попытку."
+            "Используйте кнопку «🌐 Открыть окно входа» или войдите в браузере и повторите."
         )
     return "\n".join(lines) + "\n", count

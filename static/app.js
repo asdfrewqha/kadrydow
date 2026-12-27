@@ -265,14 +265,18 @@ async function createSubfolder() {
 }
 
 // Credentials / Providers
+let currentAuthProvider = null;
+
 async function loadCredentials() {
   const data = await api("/api/credentials");
   const list = data.providers || [];
   $("providersList").innerHTML = list
     .map((p) => {
-      const status = p.configured
-        ? `<span class="tag ok">Подключено</span>`
-        : `<span class="tag warn">Нужен вход</span>`;
+      const status = p.has_active_session
+        ? `<span class="tag ok">Сессия активна</span>`
+        : p.configured
+          ? `<span class="tag warn">Только логин (нужен вход)</span>`
+          : `<span class="tag warn">Нужен вход</span>`;
       const parts = [];
       if (p.has_api_token) parts.push("API-токен");
       if (p.has_username) parts.push(`логин: ${escapeHtml(p.username)}`);
@@ -302,6 +306,14 @@ async function loadCredentials() {
 }
 
 function openAuthModal(provider) {
+  currentAuthProvider = provider;
+  const defaultUrls = {
+    kinopub: "https://kino.watch/user/login",
+    rutracker: "https://rutracker.org/forum/login.php",
+    kinogo: "https://mov.kinogo1.biz/",
+    generic: "https://",
+  };
+  const defUrl = defaultUrls[provider] || "";
   $("authModalTitle").textContent = `Вход: ${PROVIDER_TITLES[provider] || provider}`;
   const body = $("authModalBody");
 
@@ -309,8 +321,8 @@ function openAuthModal(provider) {
     provider === "kinopub"
       ? `
       <div class="auth-section">
-        <h4>Быстрая привязка устройства Kinopub (OAuth API)</h4>
-        <p class="muted">Получите код, подтвердите его в кабинете Kinopub и нажмите «Проверить».</p>
+        <h4>📱 Быстрая привязка устройства Kinopub (OAuth API)</h4>
+        <p class="muted">Самый надёжный способ для Kinopub: получите код и подтвердите его в кабинете.</p>
         <div id="kpDeviceArea"></div>
         <div style="display:flex; gap:8px;">
           <button class="btn btn-primary" id="kpGetCodeBtn" type="button">Получить код</button>
@@ -320,39 +332,149 @@ function openAuthModal(provider) {
       : "";
 
   body.innerHTML = `
+    <div id="authMsg" class="muted" style="margin-bottom:10px; font-weight:600; color:var(--text);"></div>
+
+    <div class="auth-section" style="border-color: rgba(59,130,246,0.5);">
+      <h4>🌐 Способ 1 (Рекомендуется): Отдельное окно браузера</h4>
+      <p class="muted">
+        <strong>Закрывать ваш основной Chrome НЕ нужно!</strong> Откроется отдельное чистое окно —
+        войдите в аккаунт (и при необходимости пройдите капчу), а cookies сохранятся автоматически.
+      </p>
+      <div style="margin-bottom:8px;">
+        <input type="text" id="authLoginUrl" value="${escapeHtml(defUrl)}" placeholder="Адрес страницы входа (https://...)" />
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-primary" id="openBrowserLoginBtn" type="button">🌐 1. Открыть окно входа</button>
+        <button class="btn btn-secondary hidden" id="finishBrowserLoginBtn" type="button">✅ 2. Я вошёл — сохранить Cookies</button>
+      </div>
+    </div>
+
     ${deviceSection}
+
     <div class="auth-section">
-      <h4>Подхватить Cookies из браузера (1 клик)</h4>
-      <p class="muted">Сначала откройте сайт и войдите в аккаунт в браузере, затем выберите браузер:</p>
-      <div class="input-group">
-        <select id="browserSelect">
-          <option value="chrome">Google Chrome</option>
-          <option value="edge">Microsoft Edge</option>
-          <option value="firefox">Firefox</option>
-          <option value="safari">Safari (macOS)</option>
-          <option value="brave">Brave</option>
-        </select>
-        <button class="btn btn-primary" id="grabCookiesBtn" type="button">Подхватить</button>
+      <h4>🔑 Способ 2: Прямой вход по логину и паролю</h4>
+      <div style="display:flex; flex-direction:column; gap:8px;">
+        <input type="text" id="credUser" placeholder="Логин / Email" />
+        <input type="password" id="credPass" placeholder="Пароль" />
+        <button class="btn btn-primary" id="directLoginBtn" type="button">Войти и проверить</button>
       </div>
     </div>
 
     <div class="auth-section">
-      <h4>Или введите данные вручную</h4>
+      <h4>📂 Способ 3: Загрузить cookies.txt / JSON или API-токен</h4>
       <div style="display:flex; flex-direction:column; gap:8px;">
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <input type="file" id="cookiesFileInput" accept=".txt,.json" hidden />
+          <button class="btn btn-secondary" id="pickCookiesFileBtn" type="button">📂 Выбрать файл cookies.txt / JSON</button>
+          <select id="browserSelect" style="width:auto; min-width:145px;">
+            <option value="firefox">Из Firefox</option>
+            <option value="chrome">Из Chrome (закр.)</option>
+            <option value="edge">Из Edge (закр.)</option>
+            <option value="safari">Из Safari (macOS)</option>
+          </select>
+          <button class="btn btn-secondary" id="grabCookiesBtn" type="button">Подхватить</button>
+        </div>
         <input type="text" id="credToken" placeholder="API-токен (если есть)" />
-        <input type="text" id="credUser" placeholder="Логин (для RuTracker / сайтов)" />
-        <input type="password" id="credPass" placeholder="Пароль" />
-        <textarea id="credCookies" rows="4" placeholder="Вставьте cookies.txt (Netscape / JSON) или строку Cookie: a=b; c=d"></textarea>
+        <textarea id="credCookies" rows="3" placeholder="Или вставьте содержимое cookies.txt / JSON / Cookie: ..."></textarea>
       </div>
       <div style="display:flex; justify-content:space-between; margin-top:10px;">
         <button class="btn btn-danger" id="deleteCredBtn" type="button">Удалить данные</button>
-        <button class="btn btn-primary" id="saveCredBtn" type="button">Сохранить</button>
+        <button class="btn btn-primary" id="saveCredBtn" type="button">Сохранить вручную</button>
       </div>
     </div>
-    <div id="authMsg" class="muted"></div>
   `;
 
   $("authModal").classList.remove("hidden");
+
+  // Managed browser window flow (no need to close main Chrome!)
+  $("openBrowserLoginBtn").addEventListener("click", async () => {
+    try {
+      $("openBrowserLoginBtn").disabled = true;
+      $("authMsg").textContent = "Открываю отдельное окно браузера для входа...";
+      const loginUrl = $("authLoginUrl").value.trim();
+      const res = await api(`/api/credentials/${provider}/browser-login/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ login_url: loginUrl }),
+      });
+      $("finishBrowserLoginBtn").classList.remove("hidden");
+      $("authMsg").textContent = `Окно (${res.browser}) открыто! Войдите в аккаунт — cookies подхватятся автоматически, либо нажмите кнопку «2. Я вошёл — сохранить Cookies».`;
+    } catch (err) {
+      $("authMsg").textContent = `Ошибка: ${err.message}`;
+    } finally {
+      $("openBrowserLoginBtn").disabled = false;
+    }
+  });
+
+  $("finishBrowserLoginBtn").addEventListener("click", async () => {
+    try {
+      $("finishBrowserLoginBtn").disabled = true;
+      $("authMsg").textContent = "Считываю cookies из окна браузера...";
+      const res = await api(`/api/credentials/${provider}/browser-login/finish`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ login_url: $("authLoginUrl").value.trim() }),
+      });
+      $("authMsg").textContent = `✅ ${res.message}`;
+      $("finishBrowserLoginBtn").classList.add("hidden");
+      await loadCredentials();
+    } catch (err) {
+      $("authMsg").textContent = `Ошибка: ${err.message}`;
+    } finally {
+      $("finishBrowserLoginBtn").disabled = false;
+    }
+  });
+
+  // Real verified login/password flow
+  $("directLoginBtn").addEventListener("click", async () => {
+    const username = $("credUser").value.trim();
+    const password = $("credPass").value;
+    if (!username || !password) {
+      $("authMsg").textContent = "Введите логин и пароль.";
+      return;
+    }
+    try {
+      $("directLoginBtn").disabled = true;
+      $("authMsg").textContent = "Выполняю вход и проверяю сессию...";
+      const res = await api(`/api/credentials/${provider}/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username,
+          password,
+          login_url: $("authLoginUrl").value.trim(),
+        }),
+      });
+      $("authMsg").textContent = `✅ ${res.message}`;
+      await loadCredentials();
+    } catch (err) {
+      $("authMsg").textContent = `❌ ${err.message}`;
+    } finally {
+      $("directLoginBtn").disabled = false;
+    }
+  });
+
+  // Upload cookies.txt / JSON file directly
+  $("pickCookiesFileBtn").addEventListener("click", () => $("cookiesFileInput").click());
+  $("cookiesFileInput").addEventListener("change", () => {
+    const file = $("cookiesFileInput").files && $("cookiesFileInput").files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        await api(`/api/credentials/${provider}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cookies_raw: String(reader.result || "") }),
+        });
+        $("authMsg").textContent = `✅ Файл «${file.name}» загружен и зашифрован!`;
+        await loadCredentials();
+      } catch (err) {
+        $("authMsg").textContent = `❌ ${err.message}`;
+      }
+    };
+    reader.readAsText(file);
+  });
 
   if ($("kpGetCodeBtn")) {
     $("kpGetCodeBtn").addEventListener("click", async () => {
@@ -375,7 +497,7 @@ function openAuthModal(provider) {
       try {
         const res = await api("/api/credentials/kinopub/device-poll", { method: "POST" });
         if (res.authorized) {
-          $("authMsg").textContent = "Успешно авторизовано!";
+          $("authMsg").textContent = "✅ Успешно авторизовано!";
           await loadCredentials();
           setTimeout(() => $("authModal").classList.add("hidden"), 600);
         } else {
@@ -396,10 +518,10 @@ function openAuthModal(provider) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ browser }),
       });
-      $("authMsg").textContent = `Сохранено cookies: ${res.count} шт.`;
+      $("authMsg").textContent = `✅ Сохранено cookies: ${res.count} шт.`;
       await loadCredentials();
     } catch (err) {
-      $("authMsg").textContent = `Ошибка: ${err.message}`;
+      $("authMsg").textContent = `❌ ${err.message}`;
     }
   });
 
@@ -415,10 +537,10 @@ function openAuthModal(provider) {
           cookies_raw: $("credCookies").value,
         }),
       });
-      $("authMsg").textContent = "Сохранено в зашифрованное хранилище!";
+      $("authMsg").textContent = "✅ Сохранено в зашифрованное хранилище!";
       await loadCredentials();
     } catch (err) {
-      $("authMsg").textContent = `Ошибка: ${err.message}`;
+      $("authMsg").textContent = `❌ ${err.message}`;
     }
   });
 
@@ -680,6 +802,12 @@ function connectWs() {
         if (!msg.state.busy) {
           $("installAllBtn").disabled = false;
           loadSystemStatus();
+        }
+      } else if (msg.type === "auth_updated") {
+        loadCredentials();
+        if (currentAuthProvider === msg.provider && $("authMsg")) {
+          $("authMsg").textContent = `✅ ${msg.message || "Вход выполнен и cookies сохранены!"}`;
+          if ($("finishBrowserLoginBtn")) $("finishBrowserLoginBtn").classList.add("hidden");
         }
       }
     } catch {
