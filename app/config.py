@@ -20,9 +20,10 @@ TMP_DIR = APP_ROOT / "tmp"
 STATIC_DIR = APP_ROOT / "static"
 PRESETS_CSV_DIR = APP_ROOT / "presets" / "csv"
 USER_CSV_DIR = DATA_DIR / "csv_library"
+TORRENTS_DIR = DATA_DIR / "torrents"
 DB_PATH = DATA_DIR / "pipeline.db"
 
-for _d in (DATA_DIR, BIN_DIR, LOGS_DIR, TMP_DIR, USER_CSV_DIR):
+for _d in (DATA_DIR, BIN_DIR, LOGS_DIR, TMP_DIR, USER_CSV_DIR, TORRENTS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 

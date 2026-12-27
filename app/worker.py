@@ -49,6 +49,7 @@ class PipelineWorker:
         self._cancel_event = threading.Event()
         self._last_progress_emit = 0.0
         self._last_vpn_reason = ""
+        self._auth_pause_reason = ""
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     @property
@@ -99,6 +100,7 @@ class PipelineWorker:
         self._cancel_event.clear()
         self._running = True
         self._last_vpn_reason = ""
+        self._auth_pause_reason = ""
         await self._emit({"type": "queue_state", "state": self.state_dict()})
         self._loop_task = asyncio.create_task(self._run_loop())
 
@@ -135,6 +137,13 @@ class PipelineWorker:
                 await self._emit({"type": "queue_state", "state": self.state_dict()})
                 try:
                     await self.process_single_task(task.id, settings=settings)
+                    if self._auth_pause_reason:
+                        reason = self._auth_pause_reason
+                        self._auth_pause_reason = ""
+                        self._last_vpn_reason = reason
+                        self._running = False
+                        await self._emit({"type": "vpn_alert", "reason": reason})
+                        break
                 except InterruptedError:
                     self.db.update_task(task.id, stage="queued", message="Приостановлено пользователем")
                     break
@@ -259,6 +268,7 @@ class PipelineWorker:
                 await self._emit({"type": "task_updated", "task": updated.model_dump()})
                 return updated
             except ProviderAuthError as exc:
+                self._auth_pause_reason = f"Очередь приостановлена ({task.provider}): {exc}"
                 return self._fail_task(task, str(exc))
             except Exception as exc:
                 return await self._handle_retry_or_fail(task, cfg, f"Ошибка получения источника: {exc}")
@@ -315,6 +325,7 @@ class PipelineWorker:
             except InterruptedError:
                 raise
             except ProviderAuthError as exc:
+                self._auth_pause_reason = f"Очередь приостановлена ({task.provider}): {exc}"
                 return self._fail_task(task, str(exc))
             except ProviderError as exc:
                 if not exc.retryable:

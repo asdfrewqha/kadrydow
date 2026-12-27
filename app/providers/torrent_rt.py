@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from app.config import has_libtorrent
+from app.config import TORRENTS_DIR, has_libtorrent
 from app.models import TaskRecord
 from app.providers.base import (
     DownloadProvider,
@@ -44,8 +44,59 @@ def _extract_topic_id(task: TaskRecord) -> str:
     raise ProviderError("Не удалось определить ID раздачи RuTracker", retryable=False)
 
 
+def _is_cloudflare_challenge(resp: httpx.Response) -> bool:
+    if str(resp.headers.get("cf-mitigated") or "").lower() == "challenge":
+        return True
+    if resp.status_code in (403, 503):
+        low = (resp.text or "")[:3000].lower()
+        if any(m in low for m in ("just a moment...", "cf-turnstile", "enable javascript and cookies to continue")):
+            return True
+    return False
+
+
+def _format_gateway_error(status_code: int, url: str) -> ProviderError:
+    return ProviderError(
+        f"Сервер или VPN/прокси вернул HTTP {status_code} при обращении к {url}. "
+        "Проверьте стабильность VPN/прокси и повторите.",
+        retryable=True,
+    )
+
+
 class RuTrackerProvider(DownloadProvider):
     name = "rutracker"
+
+    def _user_agent(self) -> str:
+        return str(self.vault.get("rutracker").get("user_agent") or CHROME_UA)
+
+    def _find_local_torrent(self, task: TaskRecord, topic_id: str) -> Optional[Path]:
+        """Look for a user-supplied .torrent file on Disk 1 or data/torrents/ before hitting the network."""
+        search_dirs: list[Path] = [TORRENTS_DIR]
+        if self.settings.disk1_path:
+            search_dirs.append(Path(self.settings.disk1_path))
+
+        exact_names = [
+            f"{task.item_id}.torrent",
+            f"{topic_id}.torrent",
+            f"[rutracker.org].t{topic_id}.torrent",
+            f"t{topic_id}.torrent",
+        ]
+        for directory in search_dirs:
+            if not directory.is_dir():
+                continue
+            for name in exact_names:
+                cand = directory / name
+                if cand.is_file() and cand.stat().st_size > 20:
+                    return cand
+            for cand in directory.glob("*.torrent"):
+                low = cand.name.lower()
+                if (
+                    f".t{topic_id}.torrent" in low
+                    or f"_t{topic_id}.torrent" in low
+                    or f"_{topic_id}.torrent" in low
+                    or low.startswith(f"{topic_id}.")
+                ) and cand.stat().st_size > 20:
+                    return cand
+        return None
 
     def _get_session_cookies(self) -> dict[str, str]:
         creds = self.vault.get("rutracker")
@@ -63,14 +114,28 @@ class RuTrackerProvider(DownloadProvider):
             follow_redirects=True,
             timeout=25.0,
             trust_env=True,
-            headers={"User-Agent": CHROME_UA, "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"},
+            headers={"User-Agent": self._user_agent(), "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"},
         ) as client:
-            # Prime session cookies first
-            init_resp = await client.get(login_url)
+            try:
+                init_resp = await client.get(login_url)
+            except (httpx.ProxyError, httpx.ConnectError, httpx.ReadTimeout) as exc:
+                raise ProviderError(
+                    f"Сетевая ошибка VPN/прокси при подключении к {login_url}: {exc}",
+                    retryable=True,
+                ) from exc
+
+            if _is_cloudflare_challenge(init_resp):
+                raise ProviderAuthError(
+                    "RuTracker включил защиту Cloudflare Turnstile (403) — прямой вход по паролю без браузера заблокирован. "
+                    "Нажмите «🌐 1. Открыть окно входа» и войдите вручную в открывшемся окне (либо загрузите .torrent файлы)."
+                )
+            if init_resp.status_code >= 500:
+                raise _format_gateway_error(init_resp.status_code, login_url)
+
             init_low = init_resp.text.lower()
             if "cap_sid" in init_low or "cap_code_" in init_low:
                 raise ProviderAuthError(
-                    "RuTracker запросил капчу при входе. Нажмите «🌐 Открыть окно входа» выше — "
+                    "RuTracker запросил капчу при входе. Нажмите «🌐 1. Открыть окно входа» выше — "
                     "войдите один раз в открывшемся окне, и Cookies сохранятся автоматически."
                 )
 
@@ -84,19 +149,34 @@ class RuTrackerProvider(DownloadProvider):
                 errors="replace",
             ).encode("ascii")
 
-            resp = await client.post(
-                login_url,
-                content=encoded_body,
-                headers={
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "Referer": login_url,
-                    "Origin": base,
-                },
-            )
+            try:
+                resp = await client.post(
+                    login_url,
+                    content=encoded_body,
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Referer": login_url,
+                        "Origin": base,
+                    },
+                )
+            except (httpx.ProxyError, httpx.ConnectError, httpx.ReadTimeout) as exc:
+                raise ProviderError(
+                    f"Сетевая ошибка VPN/прокси при отправке логина на {login_url}: {exc}",
+                    retryable=True,
+                ) from exc
+
+            if _is_cloudflare_challenge(resp):
+                raise ProviderAuthError(
+                    "RuTracker включил защиту Cloudflare Turnstile (403) — прямой вход по паролю без браузера заблокирован. "
+                    "Нажмите «🌐 1. Открыть окно входа» и войдите вручную в открывшемся окне (либо загрузите .torrent файлы)."
+                )
+            if resp.status_code >= 500:
+                raise _format_gateway_error(resp.status_code, login_url)
+
             resp_low = resp.text.lower()
             if "cap_sid" in resp_low or "cap_code_" in resp_low or "g-recaptcha" in resp_low:
                 raise ProviderAuthError(
-                    "RuTracker запросил капчу при входе. Нажмите «🌐 Открыть окно входа» выше — "
+                    "RuTracker запросил капчу при входе. Нажмите «🌐 1. Открыть окно входа» выше — "
                     "войдите один раз в открывшемся окне, и Cookies сохранятся автоматически."
                 )
 
@@ -137,35 +217,64 @@ class RuTrackerProvider(DownloadProvider):
 
     async def resolve(self, task: TaskRecord) -> list[ResolvedMediaItem]:
         topic_id = _extract_topic_id(task)
-        cookies = await self._login_if_needed()
-        base = self.settings.rutracker_base_url.rstrip("/")
-        dl_url = f"{base}/forum/dl.php?t={topic_id}"
 
-        async def _fetch_torrent(ck: dict[str, str]) -> httpx.Response:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, trust_env=True, cookies=ck) as client:
-                return await client.get(
-                    dl_url,
-                    headers={"Referer": f"{base}/forum/viewtopic.php?t={topic_id}", "User-Agent": CHROME_UA},
+        # 1. Local .torrent file pickup (no HTTP request needed!)
+        local_torrent = self._find_local_torrent(task, topic_id)
+        if local_torrent is not None:
+            data = local_torrent.read_bytes()
+        else:
+            cookies = await self._login_if_needed()
+            base = self.settings.rutracker_base_url.rstrip("/")
+            dl_url = f"{base}/forum/dl.php?t={topic_id}"
+            ua = self._user_agent()
+
+            async def _fetch_torrent(ck: dict[str, str]) -> httpx.Response:
+                async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, trust_env=True, cookies=ck) as client:
+                    try:
+                        return await client.get(
+                            dl_url,
+                            headers={"Referer": f"{base}/forum/viewtopic.php?t={topic_id}", "User-Agent": ua},
+                        )
+                    except (httpx.ProxyError, httpx.ConnectError, httpx.ReadTimeout) as exc:
+                        raise ProviderError(
+                            f"Сетевая ошибка VPN/прокси при скачивании .torrent ({dl_url}): {exc}",
+                            retryable=True,
+                        ) from exc
+
+            resp = await _fetch_torrent(cookies)
+            if _is_cloudflare_challenge(resp):
+                raise ProviderAuthError(
+                    "Cloudflare заблокировал автоматическое скачивание .torrent (403 Challenge). "
+                    "Откройте «Настроить» → «🌐 1. Открыть окно входа» для обновления сессии в браузере, "
+                    "либо загрузите файлы [rutracker.org].t*.torrent кнопкой «🧲 Загрузить .torrent»."
                 )
+            if resp.status_code >= 500:
+                raise _format_gateway_error(resp.status_code, dl_url)
 
-        resp = await _fetch_torrent(cookies)
-        data = resp.content
-        expired = resp.status_code in (401, 403) or (not data or not data.startswith(b"d"))
-        if expired:
-            creds = self.vault.get("rutracker")
-            if creds.get("username") and creds.get("password"):
-                self.vault.update("rutracker", cookies_netscape="")
-                await self.login_with_password(creds["username"], creds["password"])
-                resp = await _fetch_torrent(self._get_session_cookies())
-                data = resp.content
+            data = resp.content
+            expired = resp.status_code in (401, 403) or (not data or not data.startswith(b"d"))
+            if expired:
+                creds = self.vault.get("rutracker")
+                if creds.get("username") and creds.get("password"):
+                    self.vault.update("rutracker", cookies_netscape="")
+                    await self.login_with_password(creds["username"], creds["password"])
+                    resp = await _fetch_torrent(self._get_session_cookies())
+                    if _is_cloudflare_challenge(resp):
+                        raise ProviderAuthError(
+                            "Cloudflare заблокировал автоматическое скачивание .torrent (403 Challenge). "
+                            "Обновите вход через «🌐 1. Открыть окно входа» или загрузите .torrent файлы."
+                        )
+                    if resp.status_code >= 500:
+                        raise _format_gateway_error(resp.status_code, dl_url)
+                    data = resp.content
 
-        if resp.status_code in (401, 403):
-            raise ProviderAuthError("Сессия RuTracker истекла. Обновите вход через «🌐 Открыть окно входа».")
-        if not data or not data.startswith(b"d"):
-            text = data[:2000].decode("utf-8", errors="ignore").lower()
-            if "login" in text or "captcha" in text:
-                raise ProviderAuthError("RuTracker требует повторного входа/Cookies.")
-            raise ProviderError("RuTracker не вернул корректный .torrent файл (возможно, раздача удалена).", retryable=False)
+            if resp.status_code in (401, 403):
+                raise ProviderAuthError("Сессия RuTracker истекла. Обновите вход через «🌐 1. Открыть окно входа».")
+            if not data or not data.startswith(b"d"):
+                text = data[:2000].decode("utf-8", errors="ignore").lower()
+                if "login" in text or "captcha" in text:
+                    raise ProviderAuthError("RuTracker требует повторного входа/Cookies.")
+                raise ProviderError("RuTracker не вернул корректный .torrent файл (возможно, раздача удалена).", retryable=False)
 
         info = inspect_torrent_files(data)
         if not info["has_video"]:

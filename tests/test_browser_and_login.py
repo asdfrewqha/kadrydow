@@ -186,3 +186,130 @@ def test_dle_web_login_and_api_endpoints(tmp_path: Path):
 
         bad = client.post("/api/credentials/rutracker/login", json={"username": "", "password": ""})
         assert bad.status_code == 400
+
+
+def _bencode_simple(obj) -> bytes:
+    if isinstance(obj, int):
+        return f"i{obj}e".encode()
+    if isinstance(obj, bytes):
+        return f"{len(obj)}:".encode() + obj
+    if isinstance(obj, dict):
+        items = sorted(obj.items(), key=lambda kv: kv[0])
+        return b"d" + b"".join(_bencode_simple(k) + _bencode_simple(v) for k, v in items) + b"e"
+    raise TypeError(type(obj))
+
+
+def test_rutracker_cloudflare_and_502_diagnostics_and_local_torrent(tmp_path: Path, monkeypatch):
+    import app.providers.torrent_rt as rt_mod
+    from app.models import TaskRecord
+    from app.providers.base import ProviderError
+
+    torrents_dir = tmp_path / "torrents"
+    torrents_dir.mkdir()
+    monkeypatch.setattr(rt_mod, "TORRENTS_DIR", torrents_dir)
+
+    vault = CredentialVault(vault_dir=tmp_path / "v", force_file_fallback=True)
+    cfg = AppSettings(disk1_path=str(tmp_path / "d1"))
+    prov = RuTrackerProvider(cfg, vault, BinaryResolver(cfg))
+    orig_client = httpx.AsyncClient
+
+    # 1. Cloudflare 403 challenge on login.php
+    def cf_login(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            text="<title>Just a moment...</title>",
+            headers={"cf-mitigated": "challenge"},
+        )
+
+    with patch(
+        "app.providers.torrent_rt.httpx.AsyncClient",
+        side_effect=lambda *a, **kw: orig_client(*a, transport=httpx.MockTransport(cf_login), **kw),
+    ):
+        with pytest.raises(ProviderAuthError) as exc_cf:
+            asyncio.run(prov.login_with_password("user", "pw"))
+    assert "cloudflare" in str(exc_cf.value).lower()
+    assert "не принял логин" not in str(exc_cf.value).lower()
+
+    # 2. 502 Bad Gateway on login.php -> retryable ProviderError mentioning 502
+    def gw_502(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, text="Bad Gateway")
+
+    with patch(
+        "app.providers.torrent_rt.httpx.AsyncClient",
+        side_effect=lambda *a, **kw: orig_client(*a, transport=httpx.MockTransport(gw_502), **kw),
+    ):
+        with pytest.raises(ProviderError) as exc_502:
+            asyncio.run(prov.login_with_password("user", "pw"))
+    assert exc_502.value.retryable is True
+    assert "502" in str(exc_502.value)
+
+    # 3. Local .torrent pickup bypasses network completely
+    sample_torrent = _bencode_simple({b"info": {b"name": b"Charade.1963.mkv", b"length": 1_200_000_000}})
+    (torrents_dir / "[rutracker.org].t1820465.torrent").write_bytes(sample_torrent)
+    task = TaskRecord(
+        id=1,
+        item_id="221056512",
+        certificate_number="221056512",
+        title="Шарада",
+        provider="rutracker",
+        source_url="https://rutracker.org/forum/viewtopic.php?t=1820465",
+        source_id="1820465",
+    )
+    items = asyncio.run(prov.resolve(task))
+    assert len(items) == 1
+    assert items[0].torrent_bytes == sample_torrent
+
+
+def test_worker_pauses_on_auth_error_and_torrents_upload(tmp_path: Path, monkeypatch):
+    import app.main as main_mod
+    from app.db import PipelineDB
+    from app.models import ParsedCsvRow
+    from app.worker import PipelineWorker
+
+    d1, d2, d3 = tmp_path / "d1", tmp_path / "d2", tmp_path / "d3"
+    for d in (d1, d2, d3):
+        d.mkdir()
+    db = PipelineDB(db_path=tmp_path / "w.db")
+    vault = CredentialVault(vault_dir=tmp_path / "v", force_file_fallback=True)
+    db.save_settings(AppSettings(disk1_path=str(d1), disk2_path=str(d2), disk3_path=str(d3)))
+
+    rows = [
+        ParsedCsvRow(row_number=2, certificate_number="1001", item_id="1001", title="T1", provider="rutracker", source_id="1820465", classification="ready_verified"),
+        ParsedCsvRow(row_number=3, certificate_number="1002", item_id="1002", title="T2", provider="rutracker", source_id="1842606", classification="ready_verified"),
+    ]
+    db.add_tasks_from_csv(rows)
+
+    worker = PipelineWorker(db=db, vault=vault)
+    fake_prov = AsyncMock()
+    fake_prov.resolve.side_effect = ProviderAuthError("Cloudflare 403")
+    with patch.object(worker, "_make_provider", return_value=fake_prov):
+        async def _run():
+            await worker.start()
+            await asyncio.wait_for(worker._loop_task, timeout=5)
+        asyncio.run(_run())
+
+    t1 = db.get_task_by_item_id("1001")
+    t2 = db.get_task_by_item_id("1002")
+    assert t1 is not None and t1.stage == "failed"
+    assert t2 is not None and t2.stage == "queued", "Second task must remain queued after auth error pauses queue!"
+    assert worker.is_running is False
+    db.close()
+
+    # Upload endpoint saves .torrent and requeues matching failed task
+    tmp_tor = tmp_path / "up_torrents"
+    tmp_tor.mkdir()
+    monkeypatch.setattr(main_mod, "TORRENTS_DIR", tmp_tor)
+    app = create_app(db_path=tmp_path / "up.db", vault_dir=tmp_path / "upv")
+    with TestClient(app) as client:
+        app.state.db.add_tasks_from_csv([rows[0]])
+        app.state.db.update_task(app.state.db.get_task_by_item_id("1001").id, stage="failed", error="cf")
+        tbytes = _bencode_simple({b"info": {b"name": b"M.mkv", b"length": 1000}})
+        resp = client.post(
+            "/api/torrents/upload",
+            files=[("files", ("[rutracker.org].t1820465.torrent", tbytes, "application/x-bittorrent"))],
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["requeued"] == 1
+        assert (tmp_tor / "[rutracker.org].t1820465.torrent").is_file()
+        assert app.state.db.get_task_by_item_id("1001").stage == "queued"
