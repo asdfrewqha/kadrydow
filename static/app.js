@@ -606,6 +606,31 @@ async function importAllPresets() {
   }
 }
 
+async function uploadTorrentFiles(files) {
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f);
+  try {
+    const res = await api("/api/torrents/upload", { method: "POST", body: fd });
+    showAlert(`Загружено .torrent: ${res.saved.length} шт. · Добавлено задач в очередь: ${res.created || 0} · Возвращено из ошибок: ${res.requeued || 0}.`);
+    await loadTasks();
+  } catch (err) {
+    showAlert(`Ошибка загрузки .torrent: ${err.message}`);
+  }
+}
+
+async function handleDroppedOrPickedFiles(fileList) {
+  const all = Array.from(fileList || []);
+  if (!all.length) return;
+  const torrents = all.filter((f) => f.name.toLowerCase().endsWith(".torrent"));
+  const csvs = all.filter((f) => !f.name.toLowerCase().endsWith(".torrent"));
+  if (torrents.length) {
+    await uploadTorrentFiles(torrents);
+  }
+  if (csvs.length) {
+    await previewCsv({ file: csvs[0] });
+  }
+}
+
 async function previewCsv(source) {
   try {
     state.pendingCsv = source;
@@ -642,6 +667,10 @@ async function previewCsv(source) {
       .join("");
     $("csvPreviewBox").classList.remove("hidden");
   } catch (err) {
+    if (source.file && String(err.message || "").toLowerCase().includes(".torrent")) {
+      await uploadTorrentFiles([source.file]);
+      return;
+    }
     showAlert(`Ошибка разбора CSV: ${err.message}`);
   }
 }
@@ -845,21 +874,18 @@ function bindEvents() {
     await api("/api/queue/clear-completed", { method: "POST" });
     await loadTasks();
   });
+  $("clearAllBtn").addEventListener("click", async () => {
+    if (!confirm("Очистить всю очередь задач? Уже готовые файлы на дисках удалены не будут.")) return;
+    const res = await api("/api/queue/clear-all", { method: "POST" });
+    showAlert(`Очередь очищена (удалено задач: ${res.removed || 0}).`);
+    await loadTasks();
+  });
   $("uploadTorrentsBtn").addEventListener("click", () => $("torrentFilesInput").click());
   $("torrentFilesInput").addEventListener("change", async () => {
     const files = $("torrentFilesInput").files;
     if (!files || !files.length) return;
-    const fd = new FormData();
-    for (const f of files) fd.append("files", f);
-    try {
-      const res = await api("/api/torrents/upload", { method: "POST", body: fd });
-      showAlert(`Загружено .torrent: ${res.saved.length} шт. Возвращено в очередь из ошибок: ${res.requeued}.`);
-      await loadTasks();
-    } catch (err) {
-      showAlert(`Ошибка загрузки .torrent: ${err.message}`);
-    } finally {
-      $("torrentFilesInput").value = "";
-    }
+    await uploadTorrentFiles(files);
+    $("torrentFilesInput").value = "";
   });
 
   document.querySelectorAll("[data-pick]").forEach((btn) =>
@@ -886,7 +912,10 @@ function bindEvents() {
   const fi = $("csvFileInput");
   dz.addEventListener("click", () => fi.click());
   fi.addEventListener("change", () => {
-    if (fi.files && fi.files[0]) previewCsv({ file: fi.files[0] });
+    if (fi.files && fi.files.length) {
+      handleDroppedOrPickedFiles(fi.files);
+      fi.value = "";
+    }
   });
   dz.addEventListener("dragover", (e) => {
     e.preventDefault();
@@ -896,8 +925,8 @@ function bindEvents() {
   dz.addEventListener("drop", (e) => {
     e.preventDefault();
     dz.classList.remove("dragover");
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      previewCsv({ file: e.dataTransfer.files[0] });
+    if (e.dataTransfer.files && e.dataTransfer.files.length) {
+      handleDroppedOrPickedFiles(e.dataTransfer.files);
     }
   });
 

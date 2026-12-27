@@ -10,6 +10,7 @@ from typing import Optional
 
 from app.config import sanitize_filename
 from app.models import AppSettings, CsvPreviewResult, ParsedCsvRow, ProviderName
+from app.providers.bencode import is_torrent_bytes
 
 AUDIO_ONLY_RE = re.compile(
     r"(\bmp3\s*\(tracks\)|\bflac\s*\(tracks\)|\bape\s*\(tracks\)|аудиокнига|\baudiobook\b|\bost\b.*mp3|\(blues\)|\(rock\)|\(jazz\))",
@@ -305,10 +306,20 @@ def parse_csv_bytes(
     settings: Optional[AppSettings] = None,
 ) -> tuple[CsvPreviewResult, list[ParsedCsvRow]]:
     """Parse every row of a CSV file, classify it, and check Disk 1-3 completion status."""
+    if is_torrent_bytes(raw_bytes):
+        raise ValueError("Это .torrent файл, а не CSV-таблица.")
+    if b"\x00" in raw_bytes[:8192]:
+        raise ValueError("Файл является бинарным, ожидается текстовый CSV.")
+
     encoding, text = detect_encoding_and_text(raw_bytes)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     delimiter = detect_delimiter(text)
-    reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
-    columns = [c.strip() for c in (reader.fieldnames or []) if c is not None]
+    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter)
+    try:
+        columns = [c.strip() for c in (reader.fieldnames or []) if c is not None]
+        raw_rows = list(reader)
+    except csv.Error as exc:
+        raise ValueError(f"Ошибка структуры CSV: {exc}") from exc
     schema = _detect_schema(columns)
 
     all_rows: list[ParsedCsvRow] = []
@@ -330,7 +341,7 @@ def parse_csv_bytes(
     sample_invalid: list[ParsedCsvRow] = []
 
     cert_keys = ("Номер ПУ", "ПУ", "certificate_number", "cert_id", "ID")
-    for idx, raw_row in enumerate(reader, start=2):
+    for idx, raw_row in enumerate(raw_rows, start=2):
         # Clean keys in case of trailing spaces
         row = {k.strip(): (v or "") for k, v in raw_row.items() if k is not None}
         counts["total"] += 1

@@ -33,10 +33,12 @@ from app.models import (
     BrowserCookieImportRequest,
     CredentialSaveRequest,
     MkdirRequest,
+    ParsedCsvRow,
     SettingsUpdate,
 )
 from app.network import check_network_status, fetch_external_ip_info
 from app.providers.base import ProviderAuthError
+from app.providers.bencode import extract_torrent_metadata, is_torrent_bytes
 from app.providers.kinopub import KinopubProvider
 from app.providers.torrent_rt import RuTrackerProvider
 from app.providers.web_hls import WebHlsProvider
@@ -152,6 +154,48 @@ def _list_catalog() -> dict[str, list[dict[str, Any]]]:
     return {"builtin": builtin, "user": user}
 
 
+def _migrate_misplaced_torrents() -> int:
+    """Move any .torrent files mistakenly saved as .csv into TORRENTS_DIR and remove the bogus .csv."""
+    moved = 0
+    if not USER_CSV_DIR.is_dir():
+        return 0
+    TORRENTS_DIR.mkdir(parents=True, exist_ok=True)
+    for p in list(USER_CSV_DIR.glob("*.csv")):
+        try:
+            raw = p.read_bytes()
+            if not is_torrent_bytes(raw):
+                continue
+            meta = extract_torrent_metadata(raw, p.name)
+            tid = meta.get("topic_id") or ""
+            dest_name = f"t{tid}.torrent" if tid else f"{sanitize_filename(p.stem, max_len=100)}.torrent"
+            dest = TORRENTS_DIR / dest_name
+            if not dest.exists():
+                dest.write_bytes(raw)
+            p.unlink(missing_ok=True)
+            moved += 1
+        except OSError:
+            continue
+    return moved
+
+
+def _find_csv_row_for_topic(topic_id: str, settings: Any) -> Optional[ParsedCsvRow]:
+    """Search user + built-in CSV catalogs for a row matching a RuTracker topic_id."""
+    if not topic_id:
+        return None
+    for base in (USER_CSV_DIR, PRESETS_CSV_DIR):
+        if not base.is_dir():
+            continue
+        for csv_path in sorted(base.glob("*.csv")):
+            try:
+                _prev, rows = parse_csv_file(csv_path, settings=settings)
+            except Exception:
+                continue
+            for r in rows:
+                if r.source_id == topic_id:
+                    return r
+    return None
+
+
 def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None) -> FastAPI:
     ws_hub = WebSocketHub()
     db = PipelineDB(db_path=db_path)
@@ -159,6 +203,7 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
     worker = PipelineWorker(db=db, vault=vault, broadcast_cb=ws_hub.broadcast)
     browser_auth = BrowserLoginManager()
     install_state: dict[str, Any] = {"busy": False, "percent": 0.0, "message": "", "error": ""}
+    _migrate_misplaced_torrents()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -456,9 +501,13 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
         if file is not None:
             raw = await file.read()
             fname = file.filename or "upload.csv"
+            try:
+                preview, _ = parse_csv_bytes(raw, filename=fname, settings=cfg)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
             if save_to_library:
                 saved_name = _save_uploaded_csv(fname, raw)
-            preview, _ = parse_csv_bytes(raw, filename=saved_name or fname, settings=cfg)
+                preview.filename = saved_name
             result = preview.model_dump()
             if saved_name:
                 result["saved_to_library"] = saved_name
@@ -466,7 +515,10 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
         target_name = catalog_file or workspace_file
         if target_name:
             target, _kind = _safe_csv_path(target_name, source=catalog_source)
-            preview, _ = parse_csv_file(target, settings=cfg)
+            try:
+                preview, _ = parse_csv_file(target, settings=cfg)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
             return preview.model_dump()
         raise HTTPException(status_code=400, detail="Передайте CSV файл или выберите его из каталога")
 
@@ -484,13 +536,20 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
         if file is not None:
             raw = await file.read()
             fname = file.filename or "upload.csv"
+            try:
+                preview, rows = parse_csv_bytes(raw, filename=fname, settings=cfg)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
             if save_to_library:
                 fname = _save_uploaded_csv(fname, raw)
-            preview, rows = parse_csv_bytes(raw, filename=fname, settings=cfg)
+                preview.filename = fname
         elif catalog_file or workspace_file:
             target, _kind = _safe_csv_path(catalog_file or workspace_file or "", source=catalog_source)
             fname = target.name
-            preview, rows = parse_csv_file(target, settings=cfg)
+            try:
+                preview, rows = parse_csv_file(target, settings=cfg)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
         else:
             raise HTTPException(status_code=400, detail="Не указан CSV файл для импорта")
 
@@ -544,39 +603,72 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
             "counts": db.task_counts(),
         }
 
-    # Batch .torrent file upload (offline fallback when Cloudflare blocks dl.php)
+    # Batch .torrent file upload (auto-matches preset/user CSV rows by topic_id or creates standalone task)
     @app.post("/api/torrents/upload")
     async def api_torrents_upload(files: list[UploadFile] = File(...)):
-        import re as _re
-
         TORRENTS_DIR.mkdir(parents=True, exist_ok=True)
+        cfg = db.get_settings()
         saved: list[str] = []
-        matched_ids: set[str] = set()
+        requeued = 0
+        created = 0
+
         for uf in files:
-            raw_name = Path(uf.filename or "").name
-            if not raw_name.lower().endswith(".torrent"):
-                continue
-            safe_name = _re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name)
+            raw_name = Path(uf.filename or "upload.torrent").name
             data = await uf.read()
-            if not data or not data.startswith(b"d"):
+            if not is_torrent_bytes(data):
                 continue
-            dest = (TORRENTS_DIR / safe_name).resolve()
+
+            meta = extract_torrent_metadata(data, raw_name)
+            topic_id = meta.get("topic_id") or ""
+            stem_safe = sanitize_filename(Path(raw_name).stem, max_len=100)
+            dest_name = f"t{topic_id}.torrent" if topic_id else f"{stem_safe}.torrent"
+            dest = (TORRENTS_DIR / dest_name).resolve()
             if dest.parent != TORRENTS_DIR.resolve():
                 continue
             dest.write_bytes(data)
-            saved.append(safe_name)
-            for m in _re.findall(r"(?:^|[._\-t])(\d{4,10})(?=[._\-]|$)", safe_name.lower()):
-                matched_ids.add(m)
+            saved.append(dest_name)
 
-        requeued = 0
-        if matched_ids:
-            for t in db.list_tasks(stage="failed", limit=1000):
-                if (t.source_id and t.source_id in matched_ids) or (t.item_id in matched_ids):
-                    db.retry_task(t.id)
+            # 1. Check if matching task already exists in queue
+            matched_task = None
+            for t in db.list_tasks(stage="all", limit=2000):
+                if topic_id and t.source_id == topic_id:
+                    matched_task = t
+                    break
+                if t.item_id == stem_safe or t.certificate_number == stem_safe:
+                    matched_task = t
+                    break
+
+            if matched_task is not None:
+                if matched_task.stage in ("failed", "paused", "skipped"):
+                    db.retry_task(matched_task.id)
                     requeued += 1
+                continue
+
+            # 2. Try to look up real certificate_number & title from built-in / user CSV catalogs
+            csv_row = _find_csv_row_for_topic(topic_id, cfg) if topic_id else None
+            if csv_row is not None:
+                # Re-normalize classification so user can force-process dropped torrent even if status was 'проверить'
+                csv_row = csv_row.model_copy(update={"classification": "ready_verified", "already_completed": False})
+                added, _ = db.add_tasks_from_csv([csv_row], skip_already_completed=False)
+                created += added
+            else:
+                standalone_id = topic_id or stem_safe
+                standalone_row = ParsedCsvRow(
+                    row_number=0,
+                    certificate_number=stem_safe,
+                    item_id=stem_safe,
+                    title=meta.get("name") or stem_safe,
+                    provider="rutracker",
+                    source_id=standalone_id,
+                    source_url=f"https://rutracker.org/forum/viewtopic.php?t={topic_id}" if topic_id else "",
+                    classification="ready_verified",
+                    reason="Добавлено из .torrent файла",
+                )
+                added, _ = db.add_tasks_from_csv([standalone_row], skip_already_completed=False)
+                created += added
 
         await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
-        return {"ok": True, "saved": saved, "requeued": requeued, "counts": db.task_counts()}
+        return {"ok": True, "saved": saved, "requeued": requeued, "created": created, "counts": db.task_counts()}
 
     # Tasks & Queue controls
     @app.get("/api/tasks")
@@ -645,6 +737,13 @@ def create_app(db_path: Optional[Path] = None, vault_dir: Optional[Path] = None)
     @app.post("/api/queue/clear-completed")
     async def api_queue_clear_completed():
         count = db.clear_completed()
+        await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
+        return {"ok": True, "removed": count, "counts": db.task_counts()}
+
+    @app.post("/api/queue/clear-all")
+    async def api_queue_clear_all():
+        await worker.pause()
+        count = db.clear_all_tasks()
         await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
         return {"ok": True, "removed": count, "counts": db.task_counts()}
 

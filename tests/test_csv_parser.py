@@ -82,3 +82,23 @@ def test_csv_cp1251_and_dedup_detection(tmp_path: Path):
     assert rows[0].already_completed is True
     assert rows[1].has_disk1_source is True
     assert rows[2].classification == "invalid"
+
+
+def test_csv_bare_cr_and_rejects_binary_or_torrent():
+    import pytest
+
+    # Bare CR line endings normalized cleanly without _csv.Error
+    bare_cr = "Номер ПУ;Название;Ссылка;Статус\r12345;Тест;https://example.com/v;найден\r"
+    prev, rows = parse_csv_bytes(bare_cr.encode("utf-8"), filename="cr.csv")
+    assert prev.total_rows == 1
+    assert rows[0].certificate_number == "12345"
+
+    # Binary bytes rejected cleanly with ValueError
+    with pytest.raises(ValueError):
+        parse_csv_bytes(b"PNG\x00\x00binary\r\n", filename="bad.csv")
+
+    # Bencoded .torrent bytes rejected cleanly with ValueError mentioning .torrent
+    fake_torrent = b"d4:infod6:lengthi100e4:name5:a.mkvee"
+    with pytest.raises(ValueError) as exc:
+        parse_csv_bytes(fake_torrent, filename="CHARADE.csv")
+    assert ".torrent" in str(exc.value).lower()

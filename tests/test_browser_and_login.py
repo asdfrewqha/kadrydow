@@ -311,5 +311,60 @@ def test_worker_pauses_on_auth_error_and_torrents_upload(tmp_path: Path, monkeyp
         assert resp.status_code == 200
         data = resp.json()
         assert data["requeued"] == 1
-        assert (tmp_tor / "[rutracker.org].t1820465.torrent").is_file()
+        assert (tmp_tor / "[rutracker.org].t1820465.torrent").is_file() or (tmp_tor / "t1820465.torrent").is_file()
         assert app.state.db.get_task_by_item_id("1001").stage == "queued"
+
+
+def test_smart_dropzone_migration_csv_lookup_and_clear_all(tmp_path: Path, monkeypatch):
+    import app.main as main_mod
+
+    tmp_user_csv = tmp_path / "csv_lib"
+    tmp_tor = tmp_path / "torrents"
+    tmp_user_csv.mkdir()
+    tmp_tor.mkdir()
+    monkeypatch.setattr(main_mod, "USER_CSV_DIR", tmp_user_csv)
+    monkeypatch.setattr(main_mod, "TORRENTS_DIR", tmp_tor)
+
+    # Place a stray .torrent saved as .csv in USER_CSV_DIR
+    charade_torrent = _bencode_simple(
+        {
+            b"comment": b"https://rutracker.org/forum/viewtopic.php?t=1820465",
+            b"info": {b"name": b"Charade (1963)", b"length": 1_500_000_000},
+        }
+    )
+    (tmp_user_csv / "CHARADE.csv").write_bytes(charade_torrent)
+
+    app = create_app(db_path=tmp_path / "smart.db", vault_dir=tmp_path / "sv")
+    with TestClient(app) as client:
+        # 1. Startup migration moved CHARADE.csv -> torrents/t1820465.torrent
+        assert not (tmp_user_csv / "CHARADE.csv").exists()
+        assert (tmp_tor / "t1820465.torrent").is_file()
+
+        # 2. Uploading a .torrent to /api/csv/preview returns 400 and does NOT save it as .csv
+        bad_prev = client.post(
+            "/api/csv/preview",
+            files={"file": ("OTHER.csv", charade_torrent, "text/csv")},
+            data={"save_to_library": "true"},
+        )
+        assert bad_prev.status_code == 400
+        assert ".torrent" in bad_prev.json()["detail"].lower()
+        assert not (tmp_user_csv / "OTHER.csv").exists()
+
+        # 3. Uploading CHARADE.torrent (no ID in filename!) into EMPTY queue auto-matches preset CSV (221056512 Шарада)
+        up = client.post(
+            "/api/torrents/upload",
+            files=[("files", ("CHARADE.torrent", charade_torrent, "application/x-bittorrent"))],
+        )
+        assert up.status_code == 200
+        assert up.json()["created"] == 1
+        tasks = client.get("/api/tasks").json()["tasks"]
+        assert len(tasks) == 1
+        assert tasks[0]["certificate_number"] == "221056512"
+        assert tasks[0]["title"] == "Шарада"
+        assert tasks[0]["stage"] == "queued"
+
+        # 4. clear-all clears the entire queue in 1 call
+        clr = client.post("/api/queue/clear-all")
+        assert clr.status_code == 200
+        assert clr.json()["removed"] == 1
+        assert client.get("/api/tasks").json()["tasks"] == []

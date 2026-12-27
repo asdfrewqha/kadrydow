@@ -436,6 +436,12 @@ class PipelineDB:
             self._conn.commit()
             return cur.rowcount
 
+    def clear_all_tasks(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM tasks")
+            self._conn.commit()
+            return cur.rowcount
+
     def delete_task(self, task_id: int) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
