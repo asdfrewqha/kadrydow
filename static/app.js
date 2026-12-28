@@ -123,7 +123,14 @@ function renderDiskMeta(key, info) {
   const free = info.free_gb ?? 0;
   const total = info.total_gb ?? 0;
   const exists = info.exists ? "✓" : "будет создана";
-  el.textContent = `Свободно ${free} ГБ из ${total} ГБ (${exists})`;
+  let text = `Свободно ${free} ГБ из ${total} ГБ (${exists})`;
+  if (key === "disk1" && free < 15) {
+    text += " ⚠ мало места для крупных фильмов (лучше выбрать диск >15 ГБ)";
+    el.style.color = "var(--warn, #f59e0b)";
+  } else {
+    el.style.color = "";
+  }
+  el.textContent = text;
 }
 
 async function installAllComponents() {

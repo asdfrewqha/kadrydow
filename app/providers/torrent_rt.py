@@ -1,10 +1,11 @@
 """RuTracker torrent provider (cookies/login -> .torrent video check -> aria2c OR native libtorrent + DVD VOB concat)."""
 from __future__ import annotations
 
+import errno
+import os
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -13,7 +14,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from app.config import TORRENTS_DIR, has_libtorrent
+from app.config import DATA_DIR, TORRENTS_DIR, has_libtorrent, sanitize_filename
 from app.models import TaskRecord
 from app.providers.base import (
     DownloadProvider,
@@ -364,86 +365,242 @@ class RuTrackerProvider(DownloadProvider):
             )
         ]
 
-    def _concat_dvd_vobs(self, vob_paths: list[Path], out_mkv: Path) -> Path:
+    def _probe_dvd_remux_audio_args(self, first_vob: Path) -> Optional[list[str]]:
+        """Dry-run first non-zero 16 MB of VTS_XX_1.VOB via pipe:0 to pick Matroska-compatible audio args."""
+        ffmpeg, _ = self.resolver.require_ffmpeg()
+        env = self.resolver.subprocess_env()
+        sample = b""
+        try:
+            with first_vob.open("rb") as fh:
+                for _ in range(256):
+                    block = fh.read(1024 * 1024)
+                    if not block:
+                        break
+                    if block.strip(b"\x00"):
+                        sample = block + fh.read(15 * 1024 * 1024)
+                        break
+        except OSError:
+            return None
+        if not sample:
+            return None
+
+        for audio_args in (["-c:a", "copy"], ["-c:a", "ac3", "-b:a", "192k"]):
+            cmd = [
+                str(ffmpeg),
+                "-hide_banner",
+                "-nostdin",
+                "-y",
+                "-fflags",
+                "+genpts",
+                "-probesize",
+                "16M",
+                "-analyzeduration",
+                "16M",
+                "-f",
+                "mpeg",
+                "-i",
+                "pipe:0",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-c:v",
+                "copy",
+                *audio_args,
+                "-avoid_negative_ts",
+                "make_zero",
+                "-f",
+                "matroska",
+                os.devnull,
+            ]
+            try:
+                proc = subprocess.run(cmd, input=sample, capture_output=True, env=env, timeout=30)
+                if proc.returncode == 0:
+                    return audio_args
+            except Exception:
+                continue
+        return None
+
+    def _concat_dvd_vobs(
+        self,
+        vob_paths: list[Path],
+        out_mkv: Path,
+        progress_cb: ProgressCb = None,
+        cancel_event: Optional[threading.Event] = None,
+        force_consume: Optional[bool] = None,
+    ) -> Path:
         ffmpeg, _ = self.resolver.require_ffmpeg()
         sorted_vobs = sorted(vob_paths, key=_natural_sort_key)
-        concat_arg = "concat:" + "|".join(str(p) for p in sorted_vobs)
         env = self.resolver.subprocess_env()
 
-        # Attempt 1: Lossless MKV remux with PTS generation and all DVD audio tracks
-        temp_mkv = out_mkv.with_suffix(".mkv.part")
-        cmd_mkv = [
-            str(ffmpeg),
-            "-hide_banner",
-            "-nostdin",
-            "-y",
-            "-fflags",
-            "+genpts",
-            "-i",
-            concat_arg,
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-c",
-            "copy",
-            "-avoid_negative_ts",
-            "make_zero",
-            str(temp_mkv),
-        ]
-        proc_mkv = subprocess.run(cmd_mkv, capture_output=True, env=env, timeout=1800)
-        if proc_mkv.returncode == 0 and temp_mkv.is_file() and temp_mkv.stat().st_size > 1024:
-            temp_mkv.replace(out_mkv)
-            return out_mkv
-        temp_mkv.unlink(missing_ok=True)
+        total_bytes = sum(p.stat().st_size for p in sorted_vobs if p.is_file())
+        try:
+            free_bytes = shutil.disk_usage(out_mkv.parent).free
+        except OSError:
+            free_bytes = total_bytes * 3
+        consume_inputs = (
+            force_consume
+            if force_consume is not None
+            else (free_bytes < total_bytes + 512 * 1024 * 1024)
+        )
 
-        # Attempt 2: MPEG-PS (.mpg) remux fallback for DVD codecs/timestamps incompatible with MKV copy
-        out_mpg = out_mkv.with_suffix(".mpg")
-        temp_mpg = out_mkv.with_suffix(".mpg.part")
-        cmd_mpg = [
-            str(ffmpeg),
-            "-hide_banner",
-            "-nostdin",
-            "-y",
-            "-fflags",
-            "+genpts",
-            "-i",
-            concat_arg,
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-c",
-            "copy",
-            "-f",
-            "vob",
-            str(temp_mpg),
-        ]
-        proc_mpg = subprocess.run(cmd_mpg, capture_output=True, env=env, timeout=1800)
-        if proc_mpg.returncode == 0 and temp_mpg.is_file() and temp_mpg.stat().st_size > 1024:
-            temp_mpg.replace(out_mpg)
-            return out_mpg
-        temp_mpg.unlink(missing_ok=True)
+        # Primary Path: Streaming pipe:0 MPEG-PS -> Matroska (.mkv) remux
+        audio_args = self._probe_dvd_remux_audio_args(sorted_vobs[0])
+        if audio_args is not None:
+            temp_mkv = out_mkv.with_suffix(".mkv.part")
+            temp_mkv.unlink(missing_ok=True)
+            cmd_mkv = [
+                str(ffmpeg),
+                "-hide_banner",
+                "-y",
+                "-fflags",
+                "+genpts",
+                "-probesize",
+                "50M",
+                "-analyzeduration",
+                "50M",
+                "-f",
+                "mpeg",
+                "-i",
+                "pipe:0",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-c:v",
+                "copy",
+                *audio_args,
+                "-avoid_negative_ts",
+                "make_zero",
+                "-f",
+                "matroska",
+                str(temp_mkv),
+            ]
+            proc = subprocess.Popen(
+                cmd_mkv,
+                stdin=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            stderr_tail: list[str] = []
 
-        # Attempt 3: Byte-contiguous raw .vob concatenation fallback
+            def _drain_stderr() -> None:
+                if proc.stderr is None:
+                    return
+                try:
+                    for raw_line in proc.stderr:
+                        ln = raw_line.decode("utf-8", errors="replace").strip()
+                        if ln:
+                            stderr_tail.append(ln)
+                            if len(stderr_tail) > 40:
+                                stderr_tail.pop(0)
+                except Exception:
+                    pass
+
+            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            stderr_thread.start()
+
+            pipe_broken = False
+            try:
+                assert proc.stdin is not None
+                for idx, vp in enumerate(sorted_vobs, start=1):
+                    with vp.open("rb") as src:
+                        while True:
+                            if cancel_event and cancel_event.is_set():
+                                proc.terminate()
+                                try:
+                                    proc.wait(timeout=10)
+                                except subprocess.TimeoutExpired:
+                                    proc.kill()
+                                temp_mkv.unlink(missing_ok=True)
+                                raise InterruptedError("Склейка DVD VOB остановлена пользователем")
+                            chunk = src.read(4 * 1024 * 1024)
+                            if not chunk:
+                                break
+                            try:
+                                proc.stdin.write(chunk)
+                            except (BrokenPipeError, OSError):
+                                pipe_broken = True
+                                break
+                    if pipe_broken:
+                        break
+                    if progress_cb:
+                        pct = 98.0 + 1.8 * (idx / len(sorted_vobs))
+                        progress_cb(min(99.8, pct), f"Склейка DVD VOB в MKV ({idx}/{len(sorted_vobs)})...")
+                    if consume_inputs and proc.poll() is None and temp_mkv.is_file():
+                        if temp_mkv.stat().st_size > 65536 or total_bytes <= 65536:
+                            vp.unlink(missing_ok=True)
+                try:
+                    proc.stdin.close()
+                except (BrokenPipeError, OSError):
+                    pass
+                rc = proc.wait(timeout=600)
+                stderr_thread.join(timeout=5)
+            except InterruptedError:
+                stderr_thread.join(timeout=2)
+                raise
+            except BaseException:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                stderr_thread.join(timeout=2)
+                temp_mkv.unlink(missing_ok=True)
+                raise
+
+            if rc == 0 and not pipe_broken and temp_mkv.is_file() and temp_mkv.stat().st_size > 0:
+                temp_mkv.replace(out_mkv)
+                if consume_inputs:
+                    for vp in sorted_vobs:
+                        vp.unlink(missing_ok=True)
+                return out_mkv
+
+            temp_mkv.unlink(missing_ok=True)
+            err_msg = " ".join(stderr_tail[-5:]) or f"код {rc}"
+            if not all(p.is_file() for p in sorted_vobs):
+                raise ProviderError(f"Ошибка склейки DVD VOB: {err_msg}")
+
+        # Fallback Path: Incremental in-place .vob merge (peak extra space <= 1 VOB)
         out_vob = out_mkv.with_suffix(".vob")
         temp_vob = out_mkv.with_suffix(".vob.part")
+        temp_vob.unlink(missing_ok=True)
         try:
-            with temp_vob.open("wb") as dst:
-                for vp in sorted_vobs:
-                    with vp.open("rb") as src:
-                        shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+            if consume_inputs:
+                sorted_vobs[0].replace(temp_vob)
+                with temp_vob.open("ab") as dst:
+                    for idx, vp in enumerate(sorted_vobs[1:], start=2):
+                        with vp.open("rb") as src:
+                            shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+                        dst.flush()
+                        vp.unlink(missing_ok=True)
+                        if progress_cb:
+                            pct = 98.0 + 1.8 * (idx / len(sorted_vobs))
+                            progress_cb(min(99.8, pct), f"Объединение DVD VOB ({idx}/{len(sorted_vobs)})...")
+            else:
+                with temp_vob.open("wb") as dst:
+                    for idx, vp in enumerate(sorted_vobs, start=1):
+                        with vp.open("rb") as src:
+                            shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+                        if progress_cb:
+                            pct = 98.0 + 1.8 * (idx / len(sorted_vobs))
+                            progress_cb(min(99.8, pct), f"Объединение DVD VOB ({idx}/{len(sorted_vobs)})...")
             if temp_vob.is_file() and temp_vob.stat().st_size > 0:
                 temp_vob.replace(out_vob)
                 return out_vob
         except OSError as exc:
             temp_vob.unlink(missing_ok=True)
-            err = proc_mkv.stderr.decode(errors="replace")[-500:]
-            raise ProviderError(f"Ошибка склейки DVD VOB: {exc} ({err})") from exc
+            if exc.errno == errno.ENOSPC:
+                raise ProviderError(
+                    "Недостаточно свободного места на Диске 1 для сборки DVD. "
+                    "Освободите место или выберите другой диск в Шаге 1.",
+                    retryable=False,
+                ) from exc
+            raise ProviderError(f"Ошибка склейки DVD VOB: {exc}") from exc
 
         temp_vob.unlink(missing_ok=True)
-        err = proc_mkv.stderr.decode(errors="replace")[-1000:]
-        raise ProviderError(f"Ошибка склейки DVD VOB: {err}")
+        raise ProviderError("Ошибка склейки DVD VOB: выходной файл не создан")
 
     def _download_with_aria2c(
         self,
@@ -454,6 +611,7 @@ class RuTrackerProvider(DownloadProvider):
         progress_cb: ProgressCb,
         cancel_event: Optional[threading.Event],
     ) -> None:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
         cmd = [
             str(aria2c),
             "--seed-time=0",
@@ -461,6 +619,13 @@ class RuTrackerProvider(DownloadProvider):
             "--summary-interval=2",
             "--allow-overwrite=true",
             "--auto-file-renaming=false",
+            "--continue=true",
+            "--enable-dht=true",
+            "--dht-entry-point=router.bittorrent.com:6881",
+            f"--dht-file-path={DATA_DIR / 'aria2_dht.dat'}",
+            "--enable-peer-exchange=true",
+            "--bt-enable-lpd=true",
+            "--bt-max-peers=100",
             f"--dir={dl_dir}",
         ]
         if file_indices:
@@ -573,11 +738,56 @@ class RuTrackerProvider(DownloadProvider):
             raise ProviderError("Отсутствуют данные .torrent", retryable=False)
 
         dest_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="kadro_rt_", dir=str(dest_dir)) as work_tmp:
-            work_path = Path(work_tmp)
-            dl_dir = work_path / "dl"
-            dl_dir.mkdir()
+        # Clean up legacy orphaned temporary directories created by older versions
+        for stale in dest_dir.glob("kadro_rt_*"):
+            if stale.is_dir():
+                shutil.rmtree(stale, ignore_errors=True)
 
+        work_path = dest_dir / f".kadro_dl_{sanitize_filename(item.item_id)}"
+        dl_dir = work_path / "dl"
+
+        try:
+            t_info = inspect_torrent_files(item.torrent_bytes)
+            wanted_set = set(item.torrent_file_indices or [])
+            wanted_videos = (
+                [v for v in t_info["video_files"] if v.index in wanted_set]
+                if wanted_set
+                else list(t_info["video_files"])
+            )
+            wanted_bytes = sum(v.size for v in wanted_videos)
+        except Exception:
+            wanted_bytes = 0
+
+        if not dl_dir.exists():
+            try:
+                free_bytes = shutil.disk_usage(dest_dir).free
+            except OSError:
+                free_bytes = 0
+            reserve_bytes = 1024 * 1024 * 1024 if item.is_dvd_vob_set else 256 * 1024 * 1024
+            if free_bytes > 0 and wanted_bytes > 0 and free_bytes < wanted_bytes + reserve_bytes:
+                raise ProviderError(
+                    f"Недостаточно места на Диске 1 ({dest_dir}): свободно {free_bytes / (1024**3):.1f} ГБ, "
+                    f"требуется ~{(wanted_bytes + reserve_bytes) / (1024**3):.1f} ГБ. "
+                    "Освободите место или выберите другой диск в Шаге 1.",
+                    retryable=False,
+                )
+
+        dl_dir.mkdir(parents=True, exist_ok=True)
+
+        video_exts = {".vob", ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".wmv", ".webm"}
+        existing_has_aria2 = any(dl_dir.rglob("*.aria2"))
+        existing_video_bytes = sum(
+            p.stat().st_size
+            for p in dl_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in video_exts and not p.name.lower().endswith("_0.vob")
+        )
+        already_downloaded = (
+            not existing_has_aria2
+            and wanted_bytes > 0
+            and existing_video_bytes >= max(1024, int(wanted_bytes * 0.98))
+        )
+
+        if not already_downloaded:
             if aria2c:
                 torrent_file = work_path / "source.torrent"
                 torrent_file.write_bytes(item.torrent_bytes)
@@ -589,24 +799,31 @@ class RuTrackerProvider(DownloadProvider):
                     item.torrent_bytes, dl_dir, item.torrent_file_indices, progress_cb, cancel_event
                 )
 
-            files = [p for p in dl_dir.rglob("*") if p.is_file() and p.suffix.lower() not in (".aria2",)]
-            if not files:
-                raise ProviderError("Торрент загрузился, но видеофайлы не найдены")
+        files = [p for p in dl_dir.rglob("*") if p.is_file() and p.suffix.lower() not in (".aria2",)]
+        if not files:
+            raise ProviderError("Торрент загрузился, но видеофайлы не найдены")
 
-            if item.is_dvd_vob_set:
-                vobs = [p for p in files if p.suffix.lower() == ".vob" and not p.name.lower().endswith("_0.vob")]
-                if not vobs:
-                    raise ProviderError("Не найдены основные VOB-файлы DVD")
-                if progress_cb:
-                    progress_cb(98.0, "Склейка DVD VOB (видео + звук)...")
-                out_mkv = dest_dir / f"{item.item_id}.mkv"
-                return self._concat_dvd_vobs(vobs, out_mkv)
-
-            chosen = max(files, key=lambda p: p.stat().st_size)
-            final_ext = chosen.suffix.lower() or item.ext or ".mkv"
-            dest_file = dest_dir / f"{item.item_id}{final_ext}"
-            dest_file.unlink(missing_ok=True)
-            shutil.move(str(chosen), str(dest_file))
+        if item.is_dvd_vob_set:
+            vobs = [p for p in files if p.suffix.lower() == ".vob" and not p.name.lower().endswith("_0.vob")]
+            if not vobs:
+                raise ProviderError("Не найдены основные VOB-файлы DVD")
             if progress_cb:
-                progress_cb(100.0, f"Скачано: {dest_file.name}")
-            return dest_file
+                progress_cb(98.0, "Склейка DVD VOB (видео + звук)...")
+            out_mkv = dest_dir / f"{item.item_id}.mkv"
+            out_file = self._concat_dvd_vobs(
+                vobs, out_mkv, progress_cb=progress_cb, cancel_event=cancel_event
+            )
+            shutil.rmtree(work_path, ignore_errors=True)
+            if progress_cb:
+                progress_cb(100.0, f"Скачано и собрано: {out_file.name}")
+            return out_file
+
+        chosen = max(files, key=lambda p: p.stat().st_size)
+        final_ext = chosen.suffix.lower() or item.ext or ".mkv"
+        dest_file = dest_dir / f"{item.item_id}{final_ext}"
+        dest_file.unlink(missing_ok=True)
+        shutil.move(str(chosen), str(dest_file))
+        shutil.rmtree(work_path, ignore_errors=True)
+        if progress_cb:
+            progress_cb(100.0, f"Скачано: {dest_file.name}")
+        return dest_file
