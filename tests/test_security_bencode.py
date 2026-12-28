@@ -159,7 +159,7 @@ def test_standalone_torrent_resolve_and_dvd_vob_fallbacks(tmp_path: Path, monkey
     assert resolved[0].item_id == "MyCustomFilm"
     assert resolved[0].torrent_bytes == standalone_t
 
-    # 2. _concat_dvd_vobs natural sorting & fallback chain (MKV fails -> MPEG-PS succeeds; both fail -> raw VOB concat)
+    # 2. _concat_dvd_vobs natural sorting & incremental in-place .vob fallback when remux probe returns None
     vob2 = tmp_path / "VTS_04_2.VOB"
     vob10 = tmp_path / "VTS_04_10.VOB"
     vob1 = tmp_path / "VTS_04_1.VOB"
@@ -168,33 +168,8 @@ def test_standalone_torrent_resolve_and_dvd_vob_fallbacks(tmp_path: Path, monkey
     vob10.write_bytes(b"CCC")
     out_mkv = tmp_path / "charade.mkv"
 
-    seen_cmds: list[list[str]] = []
-
-    def fake_run_mpg_ok(cmd, capture_output=True, env=None, timeout=1800):
-        seen_cmds.append(cmd)
-        out_path = Path(cmd[-1])
-        if out_path.name.endswith(".mpg.part"):
-            out_path.write_bytes(b"M" * 2048)
-            return SimpleNamespace(returncode=0, stderr=b"")
-        return SimpleNamespace(returncode=1, stderr=b"mkv copy failed")
-
-    import app.providers.torrent_rt as rt_mod
-
-    monkeypatch.setattr(rt_mod.subprocess, "run", fake_run_mpg_ok)
-    res_mpg = prov._concat_dvd_vobs([vob10, vob2, vob1], out_mkv)
-    assert res_mpg.suffix == ".mpg"
-    assert res_mpg.is_file()
-    # Natural sort order VTS_04_1 -> VTS_04_2 -> VTS_04_10 in concat: arg and -fflags +genpts present
-    idx_i = seen_cmds[0].index("-i")
-    assert seen_cmds[0][seen_cmds[0].index("-fflags") + 1] == "+genpts"
-    assert seen_cmds[0][idx_i + 1].endswith("VTS_04_1.VOB|" + str(vob2) + "|" + str(vob10))
-    assert "0:a?" in seen_cmds[0]
-
-    # When both ffmpeg attempts fail, byte-contiguous .vob concat succeeds in natural order
-    def fake_run_all_fail(cmd, capture_output=True, env=None, timeout=1800):
-        return SimpleNamespace(returncode=1, stderr=b"ffmpeg failed")
-
-    monkeypatch.setattr(rt_mod.subprocess, "run", fake_run_all_fail)
-    res_vob = prov._concat_dvd_vobs([vob10, vob2, vob1], out_mkv)
+    monkeypatch.setattr(prov, "_probe_dvd_remux_audio_args", lambda _p: None)
+    res_vob = prov._concat_dvd_vobs([vob10, vob2, vob1], out_mkv, force_consume=True)
     assert res_vob.suffix == ".vob"
     assert res_vob.read_bytes() == b"AAABBBCCC"
+    assert not vob1.exists() and not vob2.exists() and not vob10.exists()

@@ -121,6 +121,11 @@ def probe_media(path: Path, resolver: BinaryResolver, sample_color_frames: bool 
     """Inspect a media file with ffprobe (video, audio tracks, duration, and HDR/color metadata)."""
     _, ffprobe = resolver.require_ffmpeg()
     env = resolver.subprocess_env()
+    extra_probe = (
+        ["-probesize", "50M", "-analyzeduration", "50M"]
+        if Path(path).suffix.lower() in (".vob", ".mpg", ".mpeg", ".ts", ".m2ts")
+        else []
+    )
     proc = subprocess.run(
         [
             str(ffprobe),
@@ -130,6 +135,7 @@ def probe_media(path: Path, resolver: BinaryResolver, sample_color_frames: bool 
             "-show_format",
             "-of",
             "json",
+            *extra_probe,
             str(path),
         ],
         capture_output=True,
@@ -167,6 +173,7 @@ def probe_media(path: Path, resolver: BinaryResolver, sample_color_frames: bool 
                     "frame=color_range,color_space,color_transfer,color_primaries,side_data_list",
                     "-of",
                     "json",
+                    *extra_probe,
                     str(path),
                 ],
                 capture_output=True,
