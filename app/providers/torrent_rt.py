@@ -35,13 +35,19 @@ ARIA_PCT_RE = re.compile(r"\((\d{1,3})%\)")
 ARIA_SPD_RE = re.compile(r"DL:([0-9.]+[KMG]?i?B)")
 
 
-def _extract_topic_id(task: TaskRecord) -> str:
+def _extract_topic_id(task: TaskRecord, required: bool = False) -> str:
     if task.source_id and task.source_id.isdigit():
         return task.source_id
     m = re.search(r"[?&]t=(\d+)", task.source_url or "")
     if m:
         return m.group(1)
-    raise ProviderError("Не удалось определить ID раздачи RuTracker", retryable=False)
+    if required:
+        raise ProviderError("Не удалось определить ID раздачи RuTracker", retryable=False)
+    return ""
+
+
+def _natural_sort_key(path: Path) -> list[Any]:
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", path.name.lower())]
 
 
 def _is_cloudflare_challenge(resp: httpx.Response) -> bool:
@@ -68,18 +74,29 @@ class RuTrackerProvider(DownloadProvider):
     def _user_agent(self) -> str:
         return str(self.vault.get("rutracker").get("user_agent") or CHROME_UA)
 
-    def _find_local_torrent(self, task: TaskRecord, topic_id: str) -> Optional[Path]:
+    def _find_local_torrent(
+        self,
+        task: TaskRecord,
+        topic_id: str,
+        torrents_dir: Optional[Path] = None,
+    ) -> Optional[Path]:
         """Look for a user-supplied .torrent file on Disk 1 or data/torrents/ before hitting the network."""
-        search_dirs: list[Path] = [TORRENTS_DIR]
+        search_dirs: list[Path] = [torrents_dir if torrents_dir is not None else TORRENTS_DIR]
         if self.settings.disk1_path:
             search_dirs.append(Path(self.settings.disk1_path))
 
-        exact_names = [
-            f"{task.item_id}.torrent",
-            f"{topic_id}.torrent",
-            f"[rutracker.org].t{topic_id}.torrent",
-            f"t{topic_id}.torrent",
-        ]
+        exact_names = [f"{task.item_id}.torrent", f"{task.certificate_number}.torrent"]
+        if task.source_id:
+            exact_names.append(f"{task.source_id}.torrent")
+        if topic_id:
+            exact_names.extend(
+                [
+                    f"{topic_id}.torrent",
+                    f"[rutracker.org].t{topic_id}.torrent",
+                    f"t{topic_id}.torrent",
+                ]
+            )
+
         for directory in search_dirs:
             if not directory.is_dir():
                 continue
@@ -87,25 +104,26 @@ class RuTrackerProvider(DownloadProvider):
                 cand = directory / name
                 if cand.is_file() and cand.stat().st_size > 20:
                     return cand
-            for cand in directory.glob("*.torrent"):
-                low = cand.name.lower()
-                if (
-                    f".t{topic_id}.torrent" in low
-                    or f"_t{topic_id}.torrent" in low
-                    or f"_{topic_id}.torrent" in low
-                    or low.startswith(f"{topic_id}.")
-                    or low == f"t{topic_id}.torrent"
-                ) and cand.stat().st_size > 20:
-                    return cand
-            # Fallback: inspect bencoded comment/publisher-url inside .torrent (e.g. CHARADE.torrent)
-            for cand in directory.glob("*.torrent"):
-                try:
-                    if cand.stat().st_size > 20:
-                        meta = extract_torrent_metadata(cand.read_bytes(), cand.name)
-                        if meta.get("topic_id") == topic_id:
-                            return cand
-                except OSError:
-                    continue
+            if topic_id:
+                for cand in directory.glob("*.torrent"):
+                    low = cand.name.lower()
+                    if (
+                        f".t{topic_id}.torrent" in low
+                        or f"_t{topic_id}.torrent" in low
+                        or f"_{topic_id}.torrent" in low
+                        or low.startswith(f"{topic_id}.")
+                        or low == f"t{topic_id}.torrent"
+                    ) and cand.stat().st_size > 20:
+                        return cand
+                # Fallback: inspect bencoded comment/publisher-url inside .torrent (e.g. CHARADE.torrent)
+                for cand in directory.glob("*.torrent"):
+                    try:
+                        if cand.stat().st_size > 20:
+                            meta = extract_torrent_metadata(cand.read_bytes(), cand.name)
+                            if meta.get("topic_id") == topic_id:
+                                return cand
+                    except OSError:
+                        continue
         return None
 
     def _get_session_cookies(self) -> dict[str, str]:
@@ -226,12 +244,17 @@ class RuTrackerProvider(DownloadProvider):
         return self._get_session_cookies()
 
     async def resolve(self, task: TaskRecord) -> list[ResolvedMediaItem]:
-        topic_id = _extract_topic_id(task)
+        topic_id = _extract_topic_id(task, required=False)
 
         # 1. Local .torrent file pickup (no HTTP request needed!)
         local_torrent = self._find_local_torrent(task, topic_id)
         if local_torrent is not None:
             data = local_torrent.read_bytes()
+        elif not topic_id:
+            raise ProviderError(
+                "Не удалось определить ID раздачи RuTracker и локальный .torrent не найден",
+                retryable=False,
+            )
         else:
             cookies = await self._login_if_needed()
             base = self.settings.rutracker_base_url.rstrip("/")
@@ -343,14 +366,47 @@ class RuTrackerProvider(DownloadProvider):
 
     def _concat_dvd_vobs(self, vob_paths: list[Path], out_mkv: Path) -> Path:
         ffmpeg, _ = self.resolver.require_ffmpeg()
-        sorted_vobs = sorted(vob_paths, key=lambda p: p.name.lower())
+        sorted_vobs = sorted(vob_paths, key=_natural_sort_key)
         concat_arg = "concat:" + "|".join(str(p) for p in sorted_vobs)
-        temp_out = out_mkv.with_suffix(".mkv.part")
-        cmd = [
+        env = self.resolver.subprocess_env()
+
+        # Attempt 1: Lossless MKV remux with PTS generation and all DVD audio tracks
+        temp_mkv = out_mkv.with_suffix(".mkv.part")
+        cmd_mkv = [
             str(ffmpeg),
             "-hide_banner",
             "-nostdin",
             "-y",
+            "-fflags",
+            "+genpts",
+            "-i",
+            concat_arg,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-c",
+            "copy",
+            "-avoid_negative_ts",
+            "make_zero",
+            str(temp_mkv),
+        ]
+        proc_mkv = subprocess.run(cmd_mkv, capture_output=True, env=env, timeout=1800)
+        if proc_mkv.returncode == 0 and temp_mkv.is_file() and temp_mkv.stat().st_size > 1024:
+            temp_mkv.replace(out_mkv)
+            return out_mkv
+        temp_mkv.unlink(missing_ok=True)
+
+        # Attempt 2: MPEG-PS (.mpg) remux fallback for DVD codecs/timestamps incompatible with MKV copy
+        out_mpg = out_mkv.with_suffix(".mpg")
+        temp_mpg = out_mkv.with_suffix(".mpg.part")
+        cmd_mpg = [
+            str(ffmpeg),
+            "-hide_banner",
+            "-nostdin",
+            "-y",
+            "-fflags",
+            "+genpts",
             "-i",
             concat_arg,
             "-map",
@@ -359,14 +415,35 @@ class RuTrackerProvider(DownloadProvider):
             "0:a:0?",
             "-c",
             "copy",
-            str(temp_out),
+            "-f",
+            "vob",
+            str(temp_mpg),
         ]
-        proc = subprocess.run(cmd, capture_output=True, env=self.resolver.subprocess_env(), timeout=1800)
-        if proc.returncode != 0 or not temp_out.is_file():
-            err = proc.stderr.decode(errors="replace")[-1000:]
-            raise ProviderError(f"Ошибка склейки DVD VOB: {err}")
-        temp_out.replace(out_mkv)
-        return out_mkv
+        proc_mpg = subprocess.run(cmd_mpg, capture_output=True, env=env, timeout=1800)
+        if proc_mpg.returncode == 0 and temp_mpg.is_file() and temp_mpg.stat().st_size > 1024:
+            temp_mpg.replace(out_mpg)
+            return out_mpg
+        temp_mpg.unlink(missing_ok=True)
+
+        # Attempt 3: Byte-contiguous raw .vob concatenation fallback
+        out_vob = out_mkv.with_suffix(".vob")
+        temp_vob = out_mkv.with_suffix(".vob.part")
+        try:
+            with temp_vob.open("wb") as dst:
+                for vp in sorted_vobs:
+                    with vp.open("rb") as src:
+                        shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+            if temp_vob.is_file() and temp_vob.stat().st_size > 0:
+                temp_vob.replace(out_vob)
+                return out_vob
+        except OSError as exc:
+            temp_vob.unlink(missing_ok=True)
+            err = proc_mkv.stderr.decode(errors="replace")[-500:]
+            raise ProviderError(f"Ошибка склейки DVD VOB: {exc} ({err})") from exc
+
+        temp_vob.unlink(missing_ok=True)
+        err = proc_mkv.stderr.decode(errors="replace")[-1000:]
+        raise ProviderError(f"Ошибка склейки DVD VOB: {err}")
 
     def _download_with_aria2c(
         self,

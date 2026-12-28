@@ -26,7 +26,8 @@ goto run_server
 call ".venv\Scripts\activate.bat"
 set "PORT=8780"
 set "URL=http://127.0.0.1:%PORT%"
+python -m app.port_guard --port %PORT%
 echo Запускаю KadroPipeline на %URL% ...
 start "" cmd /c "timeout /t 2 >nul & start %URL%"
 python -m uvicorn app.main:app --host 127.0.0.1 --port %PORT%
-pause
+if errorlevel 1 pause

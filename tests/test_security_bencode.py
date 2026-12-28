@@ -1,14 +1,18 @@
 """Tests for CredentialVault (Fernet encryption & cookies) and pure-Python bencode .torrent inspector."""
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 PIPELINE_ROOT = Path(__file__).resolve().parent.parent
 if str(PIPELINE_ROOT) not in sys.path:
     sys.path.insert(0, str(PIPELINE_ROOT))
 
+from app.models import AppSettings, TaskRecord
 from app.providers.bencode import bdecode, inspect_torrent_files
+from app.providers.torrent_rt import RuTrackerProvider
 from app.security import CredentialVault, cookies_netscape_to_dict, normalize_cookie_input
 
 
@@ -125,3 +129,72 @@ def test_bencode_movie_series_dvd_and_mp3_rejection():
     m_info = inspect_torrent_files(mp3_t)
     assert m_info["has_video"] is False
     assert m_info["audio_only_count"] == 2
+
+
+def test_standalone_torrent_resolve_and_dvd_vob_fallbacks(tmp_path: Path, monkeypatch):
+    # 1. Standalone non-RuTracker .torrent (no numeric topic_id) resolves from Disk 1 / torrents dir
+    d1 = tmp_path / "disk1"
+    d1.mkdir()
+    standalone_t = _bencode({b"info": {b"name": b"MyMovie.1970.mkv", b"length": 900_000_000}})
+    (d1 / "MyCustomFilm.torrent").write_bytes(standalone_t)
+
+    settings = AppSettings(disk1_path=str(d1), disk2_path=str(tmp_path / "d2"), disk3_path=str(tmp_path / "d3"))
+    vault = CredentialVault(vault_dir=tmp_path / "vault", force_file_fallback=True)
+    fake_resolver = SimpleNamespace(
+        require_ffmpeg=lambda: (Path("ffmpeg"), Path("ffprobe")),
+        subprocess_env=lambda: {},
+    )
+    prov = RuTrackerProvider(settings, vault, fake_resolver)
+    task = TaskRecord(
+        id=1,
+        certificate_number="MyCustomFilm",
+        item_id="MyCustomFilm",
+        title="MyCustomFilm",
+        provider="rutracker",
+        source_id="MyCustomFilm",
+        source_url="",
+    )
+    resolved = asyncio.run(prov.resolve(task))
+    assert len(resolved) == 1
+    assert resolved[0].item_id == "MyCustomFilm"
+    assert resolved[0].torrent_bytes == standalone_t
+
+    # 2. _concat_dvd_vobs natural sorting & fallback chain (MKV fails -> MPEG-PS succeeds; both fail -> raw VOB concat)
+    vob2 = tmp_path / "VTS_04_2.VOB"
+    vob10 = tmp_path / "VTS_04_10.VOB"
+    vob1 = tmp_path / "VTS_04_1.VOB"
+    vob1.write_bytes(b"AAA")
+    vob2.write_bytes(b"BBB")
+    vob10.write_bytes(b"CCC")
+    out_mkv = tmp_path / "charade.mkv"
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run_mpg_ok(cmd, capture_output=True, env=None, timeout=1800):
+        seen_cmds.append(cmd)
+        out_path = Path(cmd[-1])
+        if out_path.name.endswith(".mpg.part"):
+            out_path.write_bytes(b"M" * 2048)
+            return SimpleNamespace(returncode=0, stderr=b"")
+        return SimpleNamespace(returncode=1, stderr=b"mkv copy failed")
+
+    import app.providers.torrent_rt as rt_mod
+
+    monkeypatch.setattr(rt_mod.subprocess, "run", fake_run_mpg_ok)
+    res_mpg = prov._concat_dvd_vobs([vob10, vob2, vob1], out_mkv)
+    assert res_mpg.suffix == ".mpg"
+    assert res_mpg.is_file()
+    # Natural sort order VTS_04_1 -> VTS_04_2 -> VTS_04_10 in concat: arg and -fflags +genpts present
+    idx_i = seen_cmds[0].index("-i")
+    assert seen_cmds[0][seen_cmds[0].index("-fflags") + 1] == "+genpts"
+    assert seen_cmds[0][idx_i + 1].endswith("VTS_04_1.VOB|" + str(vob2) + "|" + str(vob10))
+    assert "0:a?" in seen_cmds[0]
+
+    # When both ffmpeg attempts fail, byte-contiguous .vob concat succeeds in natural order
+    def fake_run_all_fail(cmd, capture_output=True, env=None, timeout=1800):
+        return SimpleNamespace(returncode=1, stderr=b"ffmpeg failed")
+
+    monkeypatch.setattr(rt_mod.subprocess, "run", fake_run_all_fail)
+    res_vob = prov._concat_dvd_vobs([vob10, vob2, vob1], out_mkv)
+    assert res_vob.suffix == ".vob"
+    assert res_vob.read_bytes() == b"AAABBBCCC"
