@@ -52,6 +52,11 @@ def probe_for_stills(path: Path, resolver: BinaryResolver) -> dict[str, Any]:
     """Probe video stream, timeline, and color metadata (resilient to gaps and DTS-only)."""
     _, ffprobe = resolver.require_ffmpeg()
     env = resolver.subprocess_env()
+    extra_probe = (
+        ["-probesize", "50M", "-analyzeduration", "50M"]
+        if Path(path).suffix.lower() in (".vob", ".mpg", ".mpeg", ".ts", ".m2ts")
+        else []
+    )
 
     result = _run_cmd(
         [
@@ -67,6 +72,7 @@ def probe_for_stills(path: Path, resolver: BinaryResolver) -> dict[str, Any]:
             "packet=pts,dts,duration",
             "-of",
             "json",
+            *extra_probe,
             str(path),
         ],
         env=env,
@@ -92,6 +98,7 @@ def probe_for_stills(path: Path, resolver: BinaryResolver) -> dict[str, Any]:
                 "frame=color_range,color_space,color_transfer,color_primaries,side_data_list",
                 "-of",
                 "json",
+                *extra_probe,
                 str(path),
             ],
             env=env,
