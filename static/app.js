@@ -71,7 +71,15 @@ async function loadSystemStatus() {
   try {
     const data = await api("/api/system/status");
     const gv = data.git_version || {};
-    $("gitBadge").textContent = `${gv.tag || "dev"} · ${gv.branch || "?"} (${gv.commit || "?"})`;
+    const restartWarn = data.restart_needed ? " ⚠ перезапустите Start_*" : "";
+    $("gitBadge").textContent = `${gv.tag || "dev"} · ${gv.branch || "?"} (${gv.commit || "?"})${restartWarn}`;
+
+    const torCount = Number(data.saved_torrents_count || 0);
+    const syncBtn = $("syncTorrentsBtn");
+    if (syncBtn) {
+      syncBtn.classList.toggle("hidden", torCount <= 0);
+      syncBtn.textContent = `📂 Из папки .torrent (${torCount})`;
+    }
 
     const b = data.binaries || {};
     const inst = data.components_install || data.ffmpeg_install || {};
@@ -590,6 +598,43 @@ async function loadWorkspaceCsvs() {
   renderCatalogChips("userCsvList", data.user || [], true);
 }
 
+function resetTaskFiltersToAll() {
+  state.stageFilter = "all";
+  state.search = "";
+  if ($("searchInput")) $("searchInput").value = "";
+  const tabs = $("stageTabs");
+  if (tabs) {
+    tabs.querySelectorAll(".tab").forEach((t) => {
+      t.classList.toggle("active", t.dataset.stage === "all");
+    });
+  }
+}
+
+function formatTorrentItemsSummary(items) {
+  if (!Array.isArray(items) || !items.length) return "";
+  const labels = items.slice(0, 3).map((it) => `${it.item_id} — ${it.title}`);
+  if (items.length > 3) labels.push(`и ещё ${items.length - 3}`);
+  return ` (${labels.join(", ")})`;
+}
+
+async function isLikelyTorrentFile(file) {
+  if (!file) return false;
+  if (String(file.name || "").toLowerCase().endsWith(".torrent")) return true;
+  try {
+    const buf = await file.slice(0, 16).arrayBuffer();
+    const head = new TextDecoder("latin1").decode(buf);
+    return (
+      head.startsWith("d8:announce") ||
+      head.startsWith("d13:announce") ||
+      head.startsWith("d7:comment") ||
+      head.startsWith("d10:created") ||
+      head.startsWith("d4:info")
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function importAllPresets() {
   try {
     $("importAllPresetsBtn").disabled = true;
@@ -598,6 +643,7 @@ async function importAllPresets() {
     fd.append("skip_already_completed", String($("chkSkipCompleted").checked));
     const res = await api("/api/csv/import-all-presets", { method: "POST", body: fd });
     showAlert(`Загружены все стартовые списки (${(res.files || []).length} шт.): добавлено ${res.added}, пропущено дублей ${res.skipped}.`);
+    resetTaskFiltersToAll();
     await loadTasks();
   } catch (err) {
     showAlert(`Ошибка импорта стартовых CSV: ${err.message}`);
@@ -610,19 +656,56 @@ async function uploadTorrentFiles(files) {
   const fd = new FormData();
   for (const f of files) fd.append("files", f);
   try {
+    showAlert("Загружаю и проверяю .torrent...");
     const res = await api("/api/torrents/upload", { method: "POST", body: fd });
-    showAlert(`Загружено .torrent: ${res.saved.length} шт. · Добавлено задач в очередь: ${res.created || 0} · Возвращено из ошибок: ${res.requeued || 0}.`);
+    const savedCount = (res.saved || []).length;
+    if (!savedCount) {
+      showAlert("Файл не распознан как корректный .torrent.");
+      return;
+    }
+    const details = formatTorrentItemsSummary(res.items);
+    const parts = [`Загружено .torrent: ${savedCount} шт.`];
+    if (res.created) parts.push(`добавлено задач: ${res.created}`);
+    if (res.requeued) parts.push(`возвращено из ошибок: ${res.requeued}`);
+    if (res.already_queued) parts.push(`уже в очереди: ${res.already_queued}`);
+    if (res.invalid) parts.push(`пропущено некорректных: ${res.invalid}`);
+    showAlert(`${parts.join(" · ")}${details}.`);
+    resetTaskFiltersToAll();
     await loadTasks();
+    await loadSystemStatus();
   } catch (err) {
     showAlert(`Ошибка загрузки .torrent: ${err.message}`);
+  }
+}
+
+async function syncSavedTorrents() {
+  try {
+    if ($("syncTorrentsBtn")) $("syncTorrentsBtn").disabled = true;
+    showAlert("Проверяю сохранённые .torrent в папке...");
+    const res = await api("/api/torrents/sync", { method: "POST" });
+    const details = formatTorrentItemsSummary(res.items);
+    showAlert(
+      `Проверено .torrent: ${res.scanned || 0} · Добавлено: ${res.created || 0} · Возвращено: ${res.requeued || 0} · Уже в очереди: ${res.already_queued || 0}${details}.`
+    );
+    resetTaskFiltersToAll();
+    await loadTasks();
+    await loadSystemStatus();
+  } catch (err) {
+    showAlert(`Ошибка синхронизации .torrent: ${err.message}`);
+  } finally {
+    if ($("syncTorrentsBtn")) $("syncTorrentsBtn").disabled = false;
   }
 }
 
 async function handleDroppedOrPickedFiles(fileList) {
   const all = Array.from(fileList || []);
   if (!all.length) return;
-  const torrents = all.filter((f) => f.name.toLowerCase().endsWith(".torrent"));
-  const csvs = all.filter((f) => !f.name.toLowerCase().endsWith(".torrent"));
+  const torrents = [];
+  const csvs = [];
+  for (const f of all) {
+    if (await isLikelyTorrentFile(f)) torrents.push(f);
+    else csvs.push(f);
+  }
   if (torrents.length) {
     await uploadTorrentFiles(torrents);
   }
@@ -693,6 +776,7 @@ async function importCsv() {
     const res = await api("/api/csv/import", { method: "POST", body: fd });
     $("csvPreviewBox").classList.add("hidden");
     showAlert(`Импорт «${res.filename}»: добавлено в очередь ${res.added}, пропущено дублей ${res.skipped}.`);
+    resetTaskFiltersToAll();
     await loadWorkspaceCsvs();
     await loadTasks();
   } catch (err) {
@@ -881,6 +965,9 @@ function bindEvents() {
     await loadTasks();
   });
   $("uploadTorrentsBtn").addEventListener("click", () => $("torrentFilesInput").click());
+  if ($("syncTorrentsBtn")) {
+    $("syncTorrentsBtn").addEventListener("click", syncSavedTorrents);
+  }
   $("torrentFilesInput").addEventListener("change", async () => {
     const files = $("torrentFilesInput").files;
     if (!files || !files.length) return;
