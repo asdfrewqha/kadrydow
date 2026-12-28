@@ -1,6 +1,7 @@
 """FastAPI REST, built-in/user CSV catalog, WebSocket, and git_deploy smoke tests."""
 from __future__ import annotations
 
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,26 @@ if str(PIPELINE_ROOT) not in sys.path:
 
 import app.main as main_mod
 from app.main import create_app
+from app.port_guard import ensure_port_free
+
+
+def _bencode_local(obj) -> bytes:
+    if isinstance(obj, int):
+        return f"i{obj}e".encode()
+    if isinstance(obj, bytes):
+        return f"{len(obj)}:".encode() + obj
+    if isinstance(obj, str):
+        b = obj.encode("utf-8")
+        return f"{len(b)}:".encode() + b
+    if isinstance(obj, list):
+        return b"l" + b"".join(_bencode_local(x) for x in obj) + b"e"
+    if isinstance(obj, dict):
+        items = sorted(
+            ((k.encode("utf-8") if isinstance(k, str) else k, v) for k, v in obj.items()),
+            key=lambda kv: kv[0],
+        )
+        return b"d" + b"".join(_bencode_local(k) + _bencode_local(v) for k, v in items) + b"e"
+    raise TypeError(type(obj))
 
 
 def test_api_endpoints_catalog_and_websocket(tmp_path: Path, monkeypatch):
@@ -112,6 +133,92 @@ def test_api_endpoints_catalog_and_websocket(tmp_path: Path, monkeypatch):
         with client.websocket_connect("/ws") as ws:
             msg = ws.receive_json()
             assert msg["type"] == "queue_state"
+
+
+def test_no_cache_headers_shutdown_and_torrent_sync(tmp_path: Path):
+    torrents_dir = tmp_path / "torrents"
+    torrents_dir.mkdir()
+    app = create_app(
+        db_path=tmp_path / "sync.db",
+        vault_dir=tmp_path / "vault",
+        torrents_dir=torrents_dir,
+    )
+
+    charade_torrent = _bencode_local(
+        {
+            b"comment": b"https://rutracker.org/forum/viewtopic.php?t=1820465",
+            b"info": {b"name": b"Charade (1963).mkv", b"length": 1_500_000_000},
+        }
+    )
+
+    with TestClient(app) as client:
+        # 1. Cache-Control: no-store on SPA, static JS, and API
+        for path in ("/", "/static/app.js", "/api/system/status"):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            assert "no-store" in (resp.headers.get("cache-control") or "").lower()
+
+        st = client.get("/api/system/status").json()
+        assert "restart_needed" in st
+        assert "disk_git_version" in st
+        assert st["saved_torrents_count"] == 0
+
+        # 2. Pre-populate two copies of the same RuTracker topic_id torrent and sync
+        (torrents_dir / "CHARADE.torrent").write_bytes(charade_torrent)
+        (torrents_dir / "t1820465.torrent").write_bytes(charade_torrent)
+
+        sync1 = client.post("/api/torrents/sync")
+        assert sync1.status_code == 200
+        d1 = sync1.json()
+        assert d1["scanned"] == 2
+        assert d1["created"] == 1
+        assert d1["already_queued"] == 0
+
+        tasks = client.get("/api/tasks").json()["tasks"]
+        assert len(tasks) == 1
+        assert tasks[0]["item_id"] == "221056512"
+        assert "Шарада" in tasks[0]["title"]
+        assert tasks[0]["stage"] == "queued"
+
+        # Second sync must report already_queued == 1, created == 0
+        sync2 = client.post("/api/torrents/sync").json()
+        assert sync2["created"] == 0
+        assert sync2["already_queued"] == 1
+
+        # Upload endpoint reports already_queued for same torrent
+        up = client.post(
+            "/api/torrents/upload",
+            files=[("files", ("CHARADE.torrent", charade_torrent, "application/x-bittorrent"))],
+        )
+        assert up.status_code == 200
+        assert up.json()["already_queued"] == 1
+        assert up.json()["created"] == 0
+
+        # 3. Graceful shutdown dry-run
+        sd = client.post("/api/system/shutdown?dry_run=true")
+        assert sd.status_code == 200
+        assert sd.json() == {"ok": True, "shutting_down": True}
+
+
+def test_port_guard_free_and_foreign_socket():
+    # Find a free ephemeral port and confirm ensure_port_free reports already_free
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+    res_free = ensure_port_free(port=free_port, host="127.0.0.1", timeout=1.0)
+    assert res_free["freed"] is True
+    assert res_free["was_busy"] is False
+
+    # Bind a dummy foreign TCP server socket and verify port_guard refuses to touch it
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        busy_port = srv.getsockname()[1]
+        res_foreign = ensure_port_free(port=busy_port, host="127.0.0.1", timeout=1.0)
+        assert res_foreign["freed"] is False
+        assert res_foreign["was_busy"] is True
+        assert res_foreign["is_kadro"] is False
+        assert res_foreign["method"] == "foreign_process"
 
 
 def test_git_deploy_status_command():

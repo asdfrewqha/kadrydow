@@ -299,7 +299,7 @@ def test_worker_pauses_on_auth_error_and_torrents_upload(tmp_path: Path, monkeyp
     tmp_tor = tmp_path / "up_torrents"
     tmp_tor.mkdir()
     monkeypatch.setattr(main_mod, "TORRENTS_DIR", tmp_tor)
-    app = create_app(db_path=tmp_path / "up.db", vault_dir=tmp_path / "upv")
+    app = create_app(db_path=tmp_path / "up.db", vault_dir=tmp_path / "upv", torrents_dir=tmp_tor)
     with TestClient(app) as client:
         app.state.db.add_tasks_from_csv([rows[0]])
         app.state.db.update_task(app.state.db.get_task_by_item_id("1001").id, stage="failed", error="cf")
@@ -334,7 +334,7 @@ def test_smart_dropzone_migration_csv_lookup_and_clear_all(tmp_path: Path, monke
     )
     (tmp_user_csv / "CHARADE.csv").write_bytes(charade_torrent)
 
-    app = create_app(db_path=tmp_path / "smart.db", vault_dir=tmp_path / "sv")
+    app = create_app(db_path=tmp_path / "smart.db", vault_dir=tmp_path / "sv", torrents_dir=tmp_tor)
     with TestClient(app) as client:
         # 1. Startup migration moved CHARADE.csv -> torrents/t1820465.torrent
         assert not (tmp_user_csv / "CHARADE.csv").exists()

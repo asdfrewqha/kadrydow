@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>KadroPipeline — Автоматический конвейер фильмов</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.2.1" />
 </head>
 <body>
   <header class="topbar">
@@ -161,6 +161,7 @@
         <div class="queue-controls">
           <input type="file" id="torrentFilesInput" accept=".torrent" multiple hidden />
           <button class="btn btn-secondary" id="uploadTorrentsBtn" type="button" title="Загрузить [rutracker.org].t*.torrent файлы напрямую">🧲 Загрузить .torrent</button>
+          <button class="btn btn-secondary hidden" id="syncTorrentsBtn" type="button" title="Добавить в очередь сохранённые .torrent из папки data/torrents">📂 Из папки .torrent</button>
           <input type="text" id="searchInput" class="search-input" placeholder="Поиск по ПУ или названию..." />
           <button class="btn btn-secondary" id="retryFailedBtn" type="button">↻ Повторить ошибки</button>
           <button class="btn btn-secondary" id="clearDoneBtn" type="button">Очистить готовые</button>
@@ -247,6 +248,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=2.2.1"></script>
 </body>
 </html>

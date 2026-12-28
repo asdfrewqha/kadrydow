@@ -14,6 +14,7 @@ fi
 
 PORT=8780
 URL="http://127.0.0.1:${PORT}"
+.venv/bin/python -m app.port_guard --port "${PORT}" || true
 echo "Запускаю KadroPipeline на ${URL} ..."
 if command -v xdg-open >/dev/null 2>&1; then
   (sleep 2; xdg-open "${URL}") &
