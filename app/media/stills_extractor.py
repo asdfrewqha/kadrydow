@@ -95,7 +95,7 @@ def probe_for_stills(path: Path, resolver: BinaryResolver) -> dict[str, Any]:
                 "%+#32",
                 "-show_frames",
                 "-show_entries",
-                "frame=color_range,color_space,color_transfer,color_primaries,side_data_list",
+                "frame=width,height,sample_aspect_ratio,interlaced_frame,color_range,color_space,color_transfer,color_primaries,side_data_list",
                 "-of",
                 "json",
                 *extra_probe,
@@ -170,8 +170,74 @@ def probe_for_stills(path: Path, resolver: BinaryResolver) -> dict[str, Any]:
             "gaps_warning": [],
         }
 
+    # Sample one mid-film frame for long videos to catch mid-stream SAR/DAR changes (e.g. 4:3 bars -> 16:9 DVD)
+    effective_sar = str(stream.get("sample_aspect_ratio") or "1:1").strip()
+    if timeline["duration_seconds"] > 30.0:
+        try:
+            mid = _run_cmd(
+                [
+                    str(ffprobe),
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{timeline['duration_seconds'] * 0.25:.1f}",
+                    "-select_streams",
+                    "v:0",
+                    "-read_intervals",
+                    "%+#1",
+                    "-show_frames",
+                    "-show_entries",
+                    "frame=width,height,sample_aspect_ratio,interlaced_frame,color_range,color_space,color_transfer,color_primaries",
+                    "-of",
+                    "json",
+                    *extra_probe,
+                    str(path),
+                ],
+                env=env,
+                timeout=30,
+            )
+            mframes = json.loads(mid.stdout.decode("utf-8", errors="replace")).get("frames", [])
+            if mframes:
+                stream["decoded_color_samples"].extend(mframes)
+                msar = str(mframes[0].get("sample_aspect_ratio") or "").strip()
+                if msar not in ("", "0:1", "1:1", "unknown", "N/A"):
+                    effective_sar = msar
+        except Exception:
+            pass
+
+    stream["effective_sar"] = effective_sar
+    stream["effective_interlaced"] = bool(
+        str(stream.get("field_order") or "").lower().strip() in {"tt", "bb", "tb", "bt"}
+        or any(s.get("interlaced_frame") == 1 for s in stream.get("decoded_color_samples") or [])
+    )
+
     data["timeline"] = timeline
     return data
+
+
+def _build_stills_geometry_filters(stream: dict[str, Any], max_width: int) -> tuple[str, str]:
+    """Return (pre_select_vf, post_color_scale_vf) for deinterlacing and square-pixel SAR unsqueezing."""
+    pre_vf = "yadif=mode=send_frame:parity=auto:deint=interlaced," if stream.get("effective_interlaced") else ""
+    sar_str = str(stream.get("effective_sar") or stream.get("sample_aspect_ratio") or "1:1").strip()
+    num, den = 1, 1
+    if ":" in sar_str:
+        parts = sar_str.split(":", 1)
+        if parts[0].isdigit() and parts[1].isdigit() and int(parts[0]) > 0 and int(parts[1]) > 0:
+            num, den = int(parts[0]), int(parts[1])
+    w = int(stream.get("width") or 0)
+    h = int(stream.get("height") or 0)
+    if w > 0 and h > 0:
+        sq_w = max(2, int(round(w * (num / den) / 2.0)) * 2)
+        sq_h = max(2, int(round(h / 2.0)) * 2)
+        if max_width and sq_w > max_width:
+            final_w = max(2, (max_width // 2) * 2)
+            final_h = max(2, int(round(sq_h * (final_w / sq_w) / 2.0)) * 2)
+        else:
+            final_w, final_h = sq_w, sq_h
+        if (final_w, final_h) != (w, h) or num != den:
+            return pre_vf, f",scale={final_w}:{final_h}:flags=bicubic,setsar=1"
+        return pre_vf, ""
+    return pre_vf, (f",scale=w='min(iw,{max_width})':h=-2" if max_width else "")
 
 
 def resilient_color_policy(
@@ -230,6 +296,13 @@ def resilient_color_policy(
     if non_bt709:
         vf = f"scale=in_range={input_range}:out_range=pc,format=rgb24"
         interpretation = "legacy_sdr_to_srgb_assumption"
+    elif (
+        not known
+        and all(properties[k] in (None, "unknown", "unspecified") for k in ("color_space", "color_transfer", "color_primaries"))
+        and 0 < int(stream.get("height") or 0) <= 576
+    ):
+        vf = f"scale=in_color_matrix=bt601:in_range={input_range}:out_range=pc,format=rgb24"
+        interpretation = "bt601_sd_to_srgb_assumption"
     else:
         vf = (
             f"colorspace=iall=bt709:irange={input_range}:all=bt709:trc=srgb:range=pc:format=yuv444p12,"
@@ -312,13 +385,15 @@ def _extract_single_frame(
     max_width: int,
     origin: float,
     resolver: BinaryResolver,
+    pre_vf: str = "",
+    post_scale: Optional[str] = None,
 ) -> tuple[Image.Image, int, Fraction]:
-    """Extract one frame with resilient fallback from -copyts to relative seeking."""
+    """Extract one frame with original extract.py exact -copyts/select fallback + broken-DTS fallback."""
     ffmpeg, _ = resolver.require_ffmpeg()
     env = resolver.subprocess_env()
-    scale = f",scale=w='min(iw,{max_width})':h=-2" if max_width else ""
+    scale = post_scale if post_scale is not None else (f",scale=w='min(iw,{max_width})':h=-2" if max_width else "")
 
-    # Attempt 1: fast seek with -copyts
+    # Attempt 1: fast seek with -copyts (strict 0.1s accuracy as in original extract.py)
     try:
         res = _run_cmd(
             [
@@ -338,7 +413,7 @@ def _extract_single_frame(
                 "-sn",
                 "-dn",
                 "-vf",
-                "showinfo," + vf + scale,
+                f"{pre_vf}showinfo," + vf + scale,
                 "-frames:v",
                 "1",
                 "-fps_mode",
@@ -353,12 +428,50 @@ def _extract_single_frame(
             timeout=120,
         )
         pts, tb = _timestamps(res.stderr)
-        if res.stdout and pts and tb is not None and abs(float(pts[0] * tb) - (origin + position)) <= 1.5:
+        if res.stdout and pts and tb is not None and abs(float(pts[0] * tb) - (origin + position)) <= 0.1:
             return Image.open(io.BytesIO(res.stdout)).convert("RGB"), pts[0], tb
     except Exception:
         pass
 
-    # Attempt 2: standard relative seek (no -copyts, handles broken container timestamps)
+    # Attempt 2: original extract.py exact PTS select fallback with -copyts
+    try:
+        res = _run_cmd(
+            [
+                str(ffmpeg),
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "info",
+                "-copyts",
+                "-i",
+                str(path),
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-vf",
+                f"{pre_vf}select='gte(t,{origin + max(0.0, position):.6f})',showinfo," + vf + scale,
+                "-frames:v",
+                "1",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "png",
+                "-",
+            ],
+            env=env,
+            timeout=180,
+        )
+        pts, tb = _timestamps(res.stderr)
+        if res.stdout and pts and tb is not None:
+            return Image.open(io.BytesIO(res.stdout)).convert("RGB"), pts[0], tb
+    except Exception:
+        pass
+
+    # Attempt 3: relative seek fallback for DTS-only / broken timestamp containers
     try:
         res = _run_cmd(
             [
@@ -377,7 +490,7 @@ def _extract_single_frame(
                 "-sn",
                 "-dn",
                 "-vf",
-                "showinfo," + vf + scale,
+                f"{pre_vf}showinfo," + vf + scale,
                 "-frames:v",
                 "1",
                 "-f",
@@ -397,7 +510,7 @@ def _extract_single_frame(
     except Exception:
         pass
 
-    # Attempt 3: plain RGB24 fallback (in case colorspace filter rejects unusual pixel format)
+    # Attempt 4: plain RGB24 fallback (in case colorspace filter rejects unusual pixel format)
     res = _run_cmd(
         [
             str(ffmpeg),
@@ -415,7 +528,7 @@ def _extract_single_frame(
             "-sn",
             "-dn",
             "-vf",
-            "format=rgb24" + scale,
+            f"{pre_vf}format=rgb24" + scale,
             "-frames:v",
             "1",
             "-f",
@@ -440,6 +553,8 @@ def _batch_frames(
     origin: float,
     output: Path,
     resolver: BinaryResolver,
+    pre_vf: str = "",
+    post_scale: Optional[str] = None,
 ) -> dict[float, tuple[Path, int, Fraction]]:
     """Decode contiguous interval once; returns mapping position -> (png_path, pts, tb)."""
     ffmpeg, _ = resolver.require_ffmpeg()
@@ -459,7 +574,7 @@ def _batch_frames(
         return "(" + balanced_sum(items[:middle]) + "+" + balanced_sum(items[middle:]) + ")"
 
     expression = "gt(" + balanced_sum(terms) + ",0)"
-    scale = f",scale=w='min(iw,{max_width})':h=-2" if max_width else ""
+    scale = post_scale if post_scale is not None else (f",scale=w='min(iw,{max_width})':h=-2" if max_width else "")
     start = max(0.0, targets[0] - 2.0)
     span = targets[-1] - start + 2.0
 
@@ -483,7 +598,7 @@ def _batch_frames(
             "-sn",
             "-dn",
             "-vf",
-            f"select='{expression}',showinfo," + vf + scale,
+            f"{pre_vf}select='{expression}',showinfo," + vf + scale,
             "-fps_mode",
             "passthrough",
             "-c:v",
@@ -501,7 +616,7 @@ def _batch_frames(
     mapping: dict[float, tuple[Path, int, Fraction]] = {}
     for position in targets:
         i = bisect_left(actual, position - 1e-7)
-        if i == len(actual) or actual[i] - position > 0.25:
+        if i == len(actual) or actual[i] - position > 0.1:
             raise ValueError(f"Batch extraction missed target {position}")
         mapping[position] = (images[i], pts[i], tb)
     return mapping
@@ -608,9 +723,12 @@ def _extract_chunk(
     verified_metadata: dict[str, Any],
     verified_digest: str,
     cancel_event: Optional[threading.Event] = None,
+    only_sharpest: bool = False,
 ) -> dict[str, Any]:
     metadata = verified_metadata
-    vf, color = resilient_color_policy(metadata["streams"][0], resolver, assume_bt709, tonemap_hdr)
+    stream = metadata["streams"][0]
+    vf, color = resilient_color_policy(stream, resolver, assume_bt709, tonemap_hdr)
+    pre_vf, post_scale = _build_stills_geometry_filters(stream, max_width)
     origin = float(metadata["timeline"]["first_pts_seconds"])
     boundaries = [start] + _detect_cuts(path, start, duration, threshold, origin, resolver) + [start + duration]
 
@@ -627,7 +745,7 @@ def _extract_chunk(
 
     batch_map: Optional[dict[float, tuple[Path, int, Fraction]]] = None
     try:
-        batch_map = _batch_frames(path, positions, vf, max_width, origin, output, resolver)
+        batch_map = _batch_frames(path, positions, vf, max_width, origin, output, resolver, pre_vf=pre_vf, post_scale=post_scale)
     except Exception:
         # Clean partial batch folder and fall back seamlessly to per-frame resilient decode
         shutil.rmtree(output / "_batch", ignore_errors=True)
@@ -652,11 +770,13 @@ def _extract_chunk(
                     actual = float(pts * tb) - origin
                 else:
                     try:
-                        im, pts, tb = _extract_single_frame(path, requested, vf, max_width, origin, resolver)
+                        im, pts, tb = _extract_single_frame(
+                            path, requested, vf, max_width, origin, resolver, pre_vf=pre_vf, post_scale=post_scale
+                        )
                     except Exception:
                         continue
-                    actual = requested
-                if pts in seen or actual >= hi + 1.5:
+                    actual = min(requested, hi)
+                if pts in seen or actual >= hi + 1e-6:
                     continue
                 seen.add(pts)
                 ident = f"p{plan:04d}w{window + 1:02d}c{candidate}"
@@ -694,12 +814,23 @@ def _extract_chunk(
                 records.append(item)
                 group.append(item)
             if group:
-                max(group, key=lambda r: r["analysis"]["sharpness_laplacian"])["selected_by_sharpness"] = True
+                best = max(group, key=lambda r: r["analysis"]["sharpness_laplacian"])
+                best["selected_by_sharpness"] = True
+                if only_sharpest:
+                    for item in group:
+                        if item is not best:
+                            (output / item["image"]).unlink(missing_ok=True)
+                            if item in records:
+                                records.remove(item)
 
     if not records:
         raise RuntimeError("Не удалось извлечь ни одного кадра из фрагмента")
 
-    pages = _contact_sheet(output, records, color["interpretation"] in ("bt709_sdr_assumption", "legacy_sdr_to_srgb_assumption"))
+    pages = _contact_sheet(
+        output,
+        records,
+        color["interpretation"] in ("bt709_sdr_assumption", "legacy_sdr_to_srgb_assumption", "bt601_sd_to_srgb_assumption"),
+    )
     result = {
         "source_path": str(path),
         "source_sha256": verified_digest,
@@ -753,6 +884,7 @@ def extract_stills_to_disk3(
     duration: Optional[float] = None,
     progress_cb: ProgressCb = None,
     cancel_event: Optional[threading.Event] = None,
+    only_sharpest: bool = False,
 ) -> dict[str, Any]:
     """Process a source video into resumable Kadroteka-compatible chunks on Disk 3."""
     source = Path(source).resolve()
@@ -776,6 +908,8 @@ def extract_stills_to_disk3(
         "start": start,
         "duration": duration,
     }
+    if only_sharpest:
+        identity["only_sharpest"] = True
     output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = output_dir / "job.json"
 
@@ -883,6 +1017,7 @@ def extract_stills_to_disk3(
                 verified_metadata=job["source_metadata"],
                 verified_digest=sha256_hex,
                 cancel_event=cancel_event,
+                only_sharpest=only_sharpest,
             )
         except Exception as exc:
             chunk["status"] = "failed"

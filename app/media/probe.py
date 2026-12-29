@@ -29,6 +29,9 @@ class MediaInfo:
     color_range: str
     is_hdr: bool
     has_color_metadata: bool
+    sar: str = "1:1"
+    dar: str = ""
+    is_interlaced: bool = False
     audio_streams: list[dict[str, Any]] = field(default_factory=list)
     best_audio_index: Optional[int] = None
     best_audio_codec: str = ""
@@ -170,7 +173,7 @@ def probe_media(path: Path, resolver: BinaryResolver, sample_color_frames: bool 
                     "%+#16",
                     "-show_frames",
                     "-show_entries",
-                    "frame=color_range,color_space,color_transfer,color_primaries,side_data_list",
+                    "frame=width,height,sample_aspect_ratio,interlaced_frame,color_range,color_space,color_transfer,color_primaries,side_data_list",
                     "-of",
                     "json",
                     *extra_probe,
@@ -194,6 +197,58 @@ def probe_media(path: Path, resolver: BinaryResolver, sample_color_frames: bool 
                 break
         except (TypeError, ValueError):
             continue
+
+    width = int(v.get("width") or 0)
+    height = int(v.get("height") or 0)
+    sar = str(v.get("sample_aspect_ratio") or "1:1").strip()
+    dar = str(v.get("display_aspect_ratio") or "").strip()
+    field_order = str(v.get("field_order") or "").lower().strip()
+    is_interlaced = field_order in {"tt", "bb", "tb", "bt"}
+
+    if sample_color_frames and duration > 30.0:
+        try:
+            mproc = subprocess.run(
+                [
+                    str(ffprobe),
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{duration * 0.25:.1f}",
+                    "-select_streams",
+                    "v:0",
+                    "-read_intervals",
+                    "%+#1",
+                    "-show_frames",
+                    "-show_entries",
+                    "frame=pkt_size,width,height,sample_aspect_ratio,interlaced_frame,color_space,color_transfer,color_primaries",
+                    "-of",
+                    "json",
+                    *extra_probe,
+                    str(path),
+                ],
+                capture_output=True,
+                timeout=30,
+                env=env,
+            )
+            if mproc.returncode == 0 and mproc.stdout:
+                mframes = json.loads(mproc.stdout.decode("utf-8", errors="replace")).get("frames") or []
+                if mframes:
+                    mf = mframes[0]
+                    decoded_samples.append(mf)
+                    msar = str(mf.get("sample_aspect_ratio") or "").strip()
+                    if msar not in ("", "0:1", "1:1", "unknown", "N/A") and msar != sar:
+                        sar = msar
+                        if width > 0 and height > 0 and ":" in msar:
+                            sn, sd = msar.split(":", 1)
+                            if sn.isdigit() and sd.isdigit() and int(sd) > 0:
+                                dar = f"{round((width * int(sn)) / (height * int(sd)) * 100)}:100"
+                    if mf.get("interlaced_frame") == 1:
+                        is_interlaced = True
+        except Exception:
+            pass
+
+    if any(s.get("interlaced_frame") == 1 for s in decoded_samples):
+        is_interlaced = True
 
     color_space = str(v.get("color_space") or "unknown")
     color_transfer = str(v.get("color_transfer") or "unknown")
@@ -224,8 +279,8 @@ def probe_media(path: Path, resolver: BinaryResolver, sample_color_frames: bool 
     return MediaInfo(
         path=Path(path),
         duration_seconds=duration,
-        width=int(v.get("width") or 0),
-        height=int(v.get("height") or 0),
+        width=width,
+        height=height,
         fps=_parse_fps(v.get("avg_frame_rate") or v.get("r_frame_rate") or "0/1"),
         video_codec=str(v.get("codec_name") or ""),
         pix_fmt=str(v.get("pix_fmt") or ""),
@@ -235,6 +290,9 @@ def probe_media(path: Path, resolver: BinaryResolver, sample_color_frames: bool 
         color_range=color_range,
         is_hdr=is_hdr,
         has_color_metadata=has_color_meta,
+        sar=sar,
+        dar=dar,
+        is_interlaced=is_interlaced,
         audio_streams=audio_streams,
         best_audio_index=best_audio_idx,
         best_audio_codec=best_a_codec,
