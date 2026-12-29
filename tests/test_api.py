@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 PIPELINE_ROOT = Path(__file__).resolve().parent.parent
@@ -222,6 +223,8 @@ def test_port_guard_free_and_foreign_socket():
 
 
 def test_git_deploy_status_command():
+    if not (PIPELINE_ROOT / ".git").exists():
+        pytest.skip("Not a git worktree")
     script = PIPELINE_ROOT / "scripts" / "git_deploy.py"
     assert script.is_file()
     proc = subprocess.run(
@@ -233,7 +236,16 @@ def test_git_deploy_status_command():
     )
     assert proc.returncode == 0
     assert "Текущая ветка" in proc.stdout
-    assert "v0.0.0-baseline" in proc.stdout
+    assert "Релизные теги" in proc.stdout
+    tags_proc = subprocess.run(
+        ["git", "tag", "-l"],
+        cwd=str(PIPELINE_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if "v0.0.0-baseline" in (tags_proc.stdout or "").splitlines():
+        assert "v0.0.0-baseline" in proc.stdout
 
 
 def test_windows_batch_scripts_execute_cleanly():

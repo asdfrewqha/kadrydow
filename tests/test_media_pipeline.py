@@ -106,6 +106,8 @@ def _make_hdr_video(dest: Path, resolver: BinaryResolver) -> None:
         "smpte2084",
         "-colorspace",
         "bt2020nc",
+        "-x264-params",
+        "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
         "-c:a",
         "aac",
         "-ar",
