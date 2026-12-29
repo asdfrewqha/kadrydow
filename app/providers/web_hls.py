@@ -106,6 +106,107 @@ def extract_direct_stream_from_html(html: str, base_url: str, prefer_sdr: bool =
     return None
 
 
+def _parse_hls_attrs(attr_str: str) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    for m in re.finditer(r'([A-Z0-9-]+)=("([^"]*)"|[^,]*)', attr_str or ""):
+        attrs[m.group(1).upper()] = m.group(3) if m.group(3) is not None else m.group(2).strip()
+    return attrs
+
+
+def resolve_hls_master_streams(
+    m3u8_url: str,
+    headers: Optional[dict[str, str]] = None,
+    prefer_sdr: bool = True,
+) -> tuple[str, Optional[str]]:
+    """Resolve best <=1080p SDR video variant + Russian external audio from an HLS master playlist."""
+    if not (m3u8_url or "").startswith("http"):
+        return m3u8_url, None
+    try:
+        with httpx.Client(
+            follow_redirects=True,
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            trust_env=True,
+            headers=headers or {"User-Agent": BROWSER_UA},
+        ) as client:
+            resp = client.get(m3u8_url)
+    except Exception:
+        return m3u8_url, None
+
+    if resp.status_code != 200 or "#EXT-X-STREAM-INF" not in (resp.text or ""):
+        return m3u8_url, None
+
+    base_url = str(resp.url)
+    lines = [ln.strip() for ln in resp.text.splitlines() if ln.strip()]
+
+    audio_tracks: list[dict[str, str]] = []
+    variants: list[dict[str, Any]] = []
+    for i, ln in enumerate(lines):
+        if ln.startswith("#EXT-X-MEDIA:"):
+            attrs = _parse_hls_attrs(ln[len("#EXT-X-MEDIA:") :])
+            if attrs.get("TYPE", "").upper() == "AUDIO" and attrs.get("URI"):
+                audio_tracks.append(
+                    {
+                        "group": attrs.get("GROUP-ID", ""),
+                        "lang": attrs.get("LANGUAGE", "").lower(),
+                        "name": attrs.get("NAME", ""),
+                        "default": attrs.get("DEFAULT", "").upper(),
+                        "uri": urljoin(base_url, attrs["URI"]),
+                    }
+                )
+        elif ln.startswith("#EXT-X-STREAM-INF:") and i + 1 < len(lines):
+            nxt = lines[i + 1]
+            if nxt.startswith("#"):
+                continue
+            attrs = _parse_hls_attrs(ln[len("#EXT-X-STREAM-INF:") :])
+            res = attrs.get("RESOLUTION", "")
+            height = 0
+            if "x" in res.lower():
+                try:
+                    height = int(res.lower().split("x", 1)[1])
+                except ValueError:
+                    height = 0
+            try:
+                bw = int(attrs.get("AVERAGE-BANDWIDTH") or attrs.get("BANDWIDTH") or "0")
+            except ValueError:
+                bw = 0
+            codecs = attrs.get("CODECS", "").lower()
+            is_hdr_codec = any(tok in codecs for tok in ("hev1.2", "hvc1.2", "dvh1", "dvhe"))
+            variants.append(
+                {
+                    "uri": urljoin(base_url, nxt),
+                    "height": height,
+                    "bandwidth": bw,
+                    "audio_group": attrs.get("AUDIO", ""),
+                    "is_hdr": is_hdr_codec,
+                }
+            )
+
+    if not variants:
+        return m3u8_url, None
+
+    def _rank_variant(v: dict[str, Any]) -> tuple[int, int, int]:
+        h = int(v["height"])
+        sdr_ok = 1 if (not prefer_sdr or not v["is_hdr"]) else 0
+        h_score = h if (0 < h <= 1080) else (-h if h > 1080 else 1)
+        return (sdr_ok, h_score, int(v["bandwidth"]))
+
+    best_v = max(variants, key=_rank_variant)
+    best_audio_url: Optional[str] = None
+    group = best_v["audio_group"]
+    candidates = [a for a in audio_tracks if not group or a["group"] == group] or audio_tracks
+    if candidates:
+        def _rank_audio(a: dict[str, str]) -> tuple[int, int]:
+            lang = a["lang"]
+            name_low = a["name"].lower()
+            is_ru = 1 if (lang.startswith("ru") or "rus" in name_low or "рус" in name_low) else 0
+            is_def = 1 if a["default"] == "YES" else 0
+            return (is_ru, is_def)
+
+        best_audio_url = max(candidates, key=_rank_audio)["uri"]
+
+    return str(best_v["uri"]), best_audio_url
+
+
 def _check_captcha_or_drm(text: str, headers: Optional[dict[str, str]] = None) -> None:
     hdr_str = " ".join(f"{k}:{v}" for k, v in (headers or {}).items()).lower()
     low = (text or "").lower()
@@ -357,7 +458,7 @@ class WebHlsProvider(DownloadProvider):
             origin = f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else ref_url
             return {"User-Agent": BROWSER_UA, "Referer": f"{origin}/", "Origin": origin}
 
-        with httpx.Client(follow_redirects=True, timeout=25.0, trust_env=True, cookies=cookies) as client:
+        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(12.0, connect=6.0), trust_env=True, cookies=cookies) as client:
             resp = client.get(page_url, headers=base_headers)
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             _check_captcha_or_drm(resp.text, hdrs)
@@ -452,19 +553,25 @@ class WebHlsProvider(DownloadProvider):
         part_file = dest_file.with_name(dest_file.name + ".part")
         part_file.unlink(missing_ok=True)
 
+        video_url, audio_url = resolve_hls_master_streams(
+            m3u8_url,
+            headers=headers,
+            prefer_sdr=self.settings.prefer_sdr,
+        )
+
+        hdr_blob = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items() if v)
         cmd = [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1"]
-        if headers:
-            hdr_blob = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if v)
+        if hdr_blob:
+            cmd.extend(["-headers", hdr_blob])
+        cmd.extend(["-i", video_url])
+        if audio_url and audio_url != video_url:
             if hdr_blob:
                 cmd.extend(["-headers", hdr_blob])
+            cmd.extend(["-i", audio_url, "-map", "0:v:0", "-map", "1:a:0"])
+        else:
+            cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"])
         cmd.extend(
             [
-                "-i",
-                m3u8_url,
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a:0?",
                 "-c",
                 "copy",
                 "-movflags",

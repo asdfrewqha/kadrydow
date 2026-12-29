@@ -651,13 +651,33 @@ async function importAllPresets() {
     fd.append("include_needs_check", String($("chkIncludeNeedsCheck").checked));
     fd.append("skip_already_completed", String($("chkSkipCompleted").checked));
     const res = await api("/api/csv/import-all-presets", { method: "POST", body: fd });
-    showAlert(`Загружены все стартовые списки (${(res.files || []).length} шт.): добавлено ${res.added}, пропущено дублей ${res.skipped}.`);
+    showAlert(`Загружены рабочие списки (${(res.files || []).length} шт.): добавлено ${res.added}, пропущено дублей ${res.skipped}.`);
     resetTaskFiltersToAll();
     await loadTasks();
   } catch (err) {
     showAlert(`Ошибка импорта стартовых CSV: ${err.message}`);
   } finally {
     $("importAllPresetsBtn").disabled = false;
+  }
+}
+
+async function generateLocalTestDataset() {
+  const btn = $("genTestDatasetBtn");
+  try {
+    if (btn) btn.disabled = true;
+    showAlert("Генерирую 8 тестовых видеофайлов разных форматов на Диске 1...");
+    const res = await api("/api/test-dataset/generate?duration_sec=6", { method: "POST" });
+    const summary = (res.files || []).map((f) => `${f.container_ext} (${f.size_mb} МБ)`).join(", ");
+    showAlert(
+      `Создан тестовый набор на Диске 1 (${res.disk1_path}): ${res.count} файлов, ${res.total_size_mb} МБ · ${summary}. Нажмите «▶ Запустить очередь» для сквозной проверки!`
+    );
+    resetTaskFiltersToAll();
+    await loadTasks();
+    await loadSystemStatus();
+  } catch (err) {
+    showAlert(`Ошибка генерации тестового набора: ${err.message}`);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -946,6 +966,7 @@ function bindEvents() {
   $("closeAlertBtn").addEventListener("click", hideAlert);
   $("refreshVpnBtn").addEventListener("click", loadVpnStatus);
   $("installAllBtn").addEventListener("click", installAllComponents);
+  if ($("genTestDatasetBtn")) $("genTestDatasetBtn").addEventListener("click", generateLocalTestDataset);
   $("importAllPresetsBtn").addEventListener("click", importAllPresets);
   $("saveSettingsBtn").addEventListener("click", saveSettings);
   $("rememberHomeIpBtn").addEventListener("click", rememberHomeIp);

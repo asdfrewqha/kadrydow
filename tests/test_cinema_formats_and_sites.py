@@ -475,9 +475,52 @@ def test_kinopub_secret_refresh_sdr_pick_and_series_expansion(tmp_path: Path):
     assert vault.get("kinopub")["api_token"] == "fresh_tok"
 
 
+def test_resolve_hls_master_streams_prefers_sdr_1080p_and_russian_audio():
+    from app.providers.web_hls import resolve_hls_master_streams
+
+    master_m3u8 = "\n".join(
+        [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="ukr0",DEFAULT=YES,LANGUAGE="uk",URI="index-a-uk.m3u8"',
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="eng1",DEFAULT=NO,LANGUAGE="en",URI="index-a-en.m3u8"',
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="rus2",DEFAULT=NO,LANGUAGE="ru",URI="index-a-ru.m3u8"',
+            '#EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=640x360,CODECS="avc1.4d401e",AUDIO="audio0"',
+            "v360.m3u8",
+            '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS="avc1.64001f",AUDIO="audio0"',
+            "v720.m3u8",
+            '#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,CODECS="hev1.2.4.L150",AUDIO="audio0"',
+            "v2160_hdr.m3u8",
+        ]
+    )
+    orig_client = httpx.Client
+
+    def mock_hls(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=master_m3u8)
+
+    with patch(
+        "app.providers.web_hls.httpx.Client",
+        side_effect=lambda *a, **kw: orig_client(*a, transport=httpx.MockTransport(mock_hls), **kw),
+    ):
+        v_url, a_url = resolve_hls_master_streams("https://cdn.example.com/hls/master.m3u8", prefer_sdr=True)
+
+    assert v_url == "https://cdn.example.com/hls/v720.m3u8"
+    assert a_url == "https://cdn.example.com/hls/index-a-ru.m3u8"
+
+
 def test_docker_compose_files_launchers_and_path_mapping(tmp_path: Path, monkeypatch):
     if os.environ.get("KADRO_DOCKER") != "1":
-        for rel in ("Dockerfile", "docker-compose.yml", ".dockerignore", ".env.example", "Start_Docker_Windows.bat", "start_docker_mac_linux.sh"):
+        for rel in (
+            "Dockerfile",
+            "docker-compose.yml",
+            "docker-compose.windows.yml",
+            "docker-compose.mac.yml",
+            "docker-compose.linux.yml",
+            ".dockerignore",
+            ".env.example",
+            "Start_Docker_Windows.bat",
+            "start_docker_mac_linux.sh",
+        ):
             assert (PIPELINE_ROOT / rel).is_file(), f"Missing {rel}"
 
     if sys.platform == "win32":
@@ -494,25 +537,61 @@ def test_docker_compose_files_launchers_and_path_mapping(tmp_path: Path, monkeyp
         assert "CHECK_OK:" in (proc.stdout or "")
 
     if shutil.which("docker"):
-        dproc = subprocess.run(
+        for args in (
             ["docker", "compose", "config", "--quiet"],
-            cwd=str(PIPELINE_ROOT),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert dproc.returncode == 0, dproc.stderr
+            ["docker", "compose", "-f", "docker-compose.yml", "-f", "docker-compose.windows.yml", "config", "--quiet"],
+            ["docker", "compose", "-f", "docker-compose.yml", "-f", "docker-compose.mac.yml", "config", "--quiet"],
+            ["docker", "compose", "-f", "docker-compose.yml", "-f", "docker-compose.linux.yml", "config", "--quiet"],
+        ):
+            dproc = subprocess.run(args, cwd=str(PIPELINE_ROOT), capture_output=True, text=True, timeout=15)
+            assert dproc.returncode == 0, f"{args}: {dproc.stderr}"
 
-    # Verify Docker Windows-host-path remapping logic in PipelineDB.get_settings()
-    import app.db as db_mod
+    # Verify bi-directional /host_drives/<letter> normalization and root discovery
+    import app.config as cfg_mod
+
+    orig_is_dir = Path.is_dir
+    orig_iterdir = Path.iterdir
+    fake_drives = [Path("/host_drives/c"), Path("/host_drives/e")]
+
+    def fake_is_dir(self: Path) -> bool:
+        s = str(self).replace("\\", "/")
+        if s in ("/host_drives", "/host_drives/c", "/host_drives/e", "/host_drives/d"):
+            return True
+        if s.startswith("/disks/disk"):
+            return False
+        return orig_is_dir(self)
+
+    def fake_iterdir(self: Path):
+        if str(self).replace("\\", "/") == "/host_drives":
+            return iter(fake_drives)
+        return orig_iterdir(self)
+
+    # POSIX Docker mode: E:\d1 -> /host_drives/e/d1
+    monkeypatch.setattr(cfg_mod, "is_windows", lambda: False)
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
+    monkeypatch.setattr(cfg_mod, "get_disk_usage", lambda p: {"path": p, "exists": True, "free_gb": 50.0, "total_gb": 100.0, "used_percent": 50.0})
 
     db = PipelineDB(db_path=tmp_path / "dock.db")
     db.save_settings(AppSettings(disk1_path="E:\\d1", disk2_path="E:\\d2", disk3_path="E:\\d3"))
-    monkeypatch.setattr(db_mod, "_is_docker_posix", lambda: True)
-    orig_is_dir = Path.is_dir
-    monkeypatch.setattr(Path, "is_dir", lambda self: True if str(self).replace("\\", "/").startswith("/disks/disk") else orig_is_dir(self))
     mapped = db.get_settings()
-    assert mapped.disk1_path == "/disks/disk1"
-    assert mapped.disk2_path == "/disks/disk2"
-    assert mapped.disk3_path == "/disks/disk3"
+    assert mapped.disk1_path == "/host_drives/e/d1"
+    assert mapped.disk2_path == "/host_drives/e/d2"
+    assert mapped.disk3_path == "/host_drives/e/d3"
+
+    # Legacy nonexistent /disks/disk1 resets cleanly to default instead of staying stuck
+    db.save_settings(AppSettings(disk1_path="/disks/disk1", disk2_path="/disks/disk2", disk3_path="/disks/disk3"))
+    recovered = db.get_settings()
+    assert recovered.disk1_path != "/disks/disk1"
+
+    roots = cfg_mod.list_system_roots()
+    root_names = [r["name"] for r in roots]
+    assert "Диск C:" in root_names
+    assert "Диск E:" in root_names
+    assert not any("/disks/disk" in r["path"] for r in roots)
+
+    # Native Windows mode: /host_drives/e/d1 -> E:\d1
+    monkeypatch.setattr(cfg_mod, "is_windows", lambda: True)
+    assert cfg_mod.normalize_runtime_path("/host_drives/e/d1") == "E:\\d1"
+    assert cfg_mod.normalize_runtime_path("/host_drives/c") == "C:\\"
     db.close()

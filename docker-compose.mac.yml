@@ -1,0 +1,4 @@
+services:
+  kadro:
+    volumes:
+      - /Volumes:/Volumes
