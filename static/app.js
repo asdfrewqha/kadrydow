@@ -191,6 +191,7 @@ async function loadSettings() {
   $("chkDeleteSource").checked = !!s.delete_source_after_processing;
   $("chkTonemapHdr").checked = !!s.tonemap_hdr_to_sdr;
   $("chkOverwrite").checked = !!s.overwrite_existing;
+  if ($("chkOnlySharpest")) $("chkOnlySharpest").checked = !!s.stills_only_sharpest;
   $("chkVpnGuard").checked = !!s.vpn_require_active;
 }
 
@@ -203,6 +204,7 @@ async function saveSettings() {
       delete_source_after_processing: $("chkDeleteSource").checked,
       tonemap_hdr_to_sdr: $("chkTonemapHdr").checked,
       overwrite_existing: $("chkOverwrite").checked,
+      stills_only_sharpest: $("chkOnlySharpest") ? $("chkOnlySharpest").checked : false,
       vpn_require_active: $("chkVpnGuard").checked,
     };
     state.settings = await api("/api/settings", {

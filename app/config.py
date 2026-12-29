@@ -46,9 +46,9 @@ def has_libtorrent() -> bool:
 def default_disk_paths() -> tuple[str, str, str]:
     base = DATA_DIR / "storage"
     return (
-        str(base / "disk1_sources"),
-        str(base / "disk2_transcoded"),
-        str(base / "disk3_stills"),
+        os.environ.get("KADRO_DEFAULT_DISK1") or str(base / "disk1_sources"),
+        os.environ.get("KADRO_DEFAULT_DISK2") or str(base / "disk2_transcoded"),
+        os.environ.get("KADRO_DEFAULT_DISK3") or str(base / "disk3_stills"),
     )
 
 
@@ -87,6 +87,11 @@ def get_disk_usage(path_str: str) -> dict[str, Any]:
 def list_system_roots() -> list[dict[str, Any]]:
     """List mounted drives / volume roots cleanly across Windows, macOS, and Linux."""
     roots: list[Path] = []
+    if os.environ.get("KADRO_DOCKER") == "1" or Path("/disks").is_dir():
+        for dp in ("/disks/disk1", "/disks/disk2", "/disks/disk3"):
+            p = Path(dp)
+            if p.is_dir():
+                roots.append(p)
     if is_windows():
         for letter in string.ascii_uppercase:
             drive = Path(f"{letter}:\\")

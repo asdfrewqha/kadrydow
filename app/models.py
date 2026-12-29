@@ -40,6 +40,7 @@ class AppSettings(BaseModel):
     chunk_seconds: int = Field(default=300, ge=30, le=600)
     scene_threshold: float = Field(default=0.30, gt=0.05, lt=0.95)
     stills_max_width: int = Field(default=1920, ge=0, le=7680)
+    stills_only_sharpest: bool = False
     video_crf: int = Field(default=28, ge=18, le=40)
     video_maxrate: str = "450k"
     video_bufsize: str = "900k"
@@ -71,6 +72,7 @@ class SettingsUpdate(BaseModel):
     chunk_seconds: Optional[int] = Field(default=None, ge=30, le=600)
     scene_threshold: Optional[float] = Field(default=None, gt=0.05, lt=0.95)
     stills_max_width: Optional[int] = Field(default=None, ge=0, le=7680)
+    stills_only_sharpest: Optional[bool] = None
     video_crf: Optional[int] = Field(default=None, ge=18, le=40)
     video_maxrate: Optional[str] = None
     video_bufsize: Optional[str] = None

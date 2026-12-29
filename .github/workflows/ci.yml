@@ -6,6 +6,7 @@ on:
       - main
       - develop
       - "feat/**"
+      - "fix/**"
       - "hotfix/**"
   pull_request:
     branches:
@@ -36,3 +37,28 @@ jobs:
 
       - name: Run automated test suite
         run: pytest tests -v
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose config
+        run: docker compose config --quiet
+
+      - name: Build and smoke-test container
+        run: |
+          docker compose up -d --build
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8780/api/system/status >/tmp/status.json; then
+              cat /tmp/status.json
+              python3 -c "import json; d=json.load(open('/tmp/status.json')); assert d['binaries']['all_ready'] is True, d['binaries']"
+              docker compose down
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs
+          docker compose down
+          exit 1

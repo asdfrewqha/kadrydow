@@ -13,6 +13,19 @@ from app.models import AppSettings
 ProgressCb = Optional[Callable[[float, str], None]]
 
 
+def _compute_square_480p_width(info: MediaInfo) -> int:
+    if info.width <= 0 or info.height <= 0:
+        return -2
+    sar_num, sar_den = 1, 1
+    sar_str = str(info.sar or "1:1").strip()
+    if ":" in sar_str:
+        parts = sar_str.split(":", 1)
+        if parts[0].isdigit() and parts[1].isdigit() and int(parts[0]) > 0 and int(parts[1]) > 0:
+            sar_num, sar_den = int(parts[0]), int(parts[1])
+    raw_w = (480.0 * info.width * sar_num) / (info.height * sar_den)
+    return max(2, int(round(raw_w / 2.0)) * 2)
+
+
 def build_transcode_command(
     source: Path,
     temp_out: Path,
@@ -22,11 +35,15 @@ def build_transcode_command(
 ) -> list[str]:
     ffmpeg, _ = resolver.require_ffmpeg()
     vf_parts: list[str] = []
+    if info.is_interlaced:
+        vf_parts.append("yadif=mode=send_frame:parity=auto:deint=interlaced")
     if info.is_hdr and settings.tonemap_hdr_to_sdr:
         vf_parts.append(build_hdr_to_sdr_vf(resolver))
+    target_w = _compute_square_480p_width(info)
     vf_parts.extend(
         [
-            "scale=-2:480:flags=bicubic",
+            f"scale={target_w}:480:flags=bicubic",
+            "setsar=1",
             "fps=8",
             "format=yuv420p",
         ]
