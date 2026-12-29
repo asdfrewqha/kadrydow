@@ -21,15 +21,16 @@ from app.security import cookies_netscape_to_dict, httpx_jar_to_netscape
 
 # Official Kinopub OAuth public device client credentials (user pairs own account via device code)
 DEFAULT_CLIENT_ID = "xbmc"
-DEFAULT_CLIENT_SECRET = "cgg3gtcsazuzazjczagsbxcpbmzduld"
+DEFAULT_CLIENT_SECRET = "cgg3gtifu46urtfp2zp1nqtba0k2ezxh"
 
 
 def _extract_item_id(task: TaskRecord) -> str:
     if task.source_id and task.source_id.isdigit():
         return task.source_id
-    m = re.search(r"/view/(\d+)", task.source_url or "")
-    if m:
-        return m.group(1)
+    for pat in (r"/item/view/(\d+)", r"/view/(\d+)", r"/item/(\d+)"):
+        m = re.search(pat, task.source_url or "")
+        if m:
+            return m.group(1)
     raise ProviderError("Не удалось определить Kinopub ID из ссылки", retryable=False)
 
 
@@ -78,15 +79,23 @@ def _pick_sdr_stream(video_obj: dict[str, Any], prefer_sdr: bool = True) -> tupl
 class KinopubProvider(DownloadProvider):
     name = "kinopub"
 
+    def _client_creds(self) -> tuple[str, str]:
+        creds = self.vault.get("kinopub")
+        return (
+            str(creds.get("client_id") or DEFAULT_CLIENT_ID),
+            str(creds.get("client_secret") or DEFAULT_CLIENT_SECRET),
+        )
+
     async def request_device_code(self) -> dict[str, Any]:
         api = self.settings.kinopub_api_url.rstrip("/")
+        cid, csec = self._client_creds()
         async with httpx.AsyncClient(trust_env=True, timeout=15.0) as client:
             resp = await client.post(
                 f"{api}/oauth2/device",
                 data={
                     "grant_type": "device_code",
-                    "client_id": DEFAULT_CLIENT_ID,
-                    "client_secret": DEFAULT_CLIENT_SECRET,
+                    "client_id": cid,
+                    "client_secret": csec,
                 },
             )
             resp.raise_for_status()
@@ -110,13 +119,14 @@ class KinopubProvider(DownloadProvider):
         if not device_code:
             raise ProviderAuthError("Сначала запросите код привязки устройства Kinopub.")
         api = self.settings.kinopub_api_url.rstrip("/")
+        cid, csec = self._client_creds()
         async with httpx.AsyncClient(trust_env=True, timeout=15.0) as client:
             resp = await client.post(
                 f"{api}/oauth2/device",
                 data={
                     "grant_type": "device_token",
-                    "client_id": DEFAULT_CLIENT_ID,
-                    "client_secret": DEFAULT_CLIENT_SECRET,
+                    "client_id": cid,
+                    "client_secret": csec,
                     "code": device_code,
                 },
             )
@@ -138,13 +148,14 @@ class KinopubProvider(DownloadProvider):
         if not refresh:
             raise ProviderAuthError("Токен Kinopub истёк. Привяжите устройство заново в разделе «Площадки и вход».")
         api = self.settings.kinopub_api_url.rstrip("/")
+        cid, csec = self._client_creds()
         async with httpx.AsyncClient(trust_env=True, timeout=15.0) as client:
             resp = await client.post(
                 f"{api}/oauth2/token",
                 data={
                     "grant_type": "refresh_token",
-                    "client_id": DEFAULT_CLIENT_ID,
-                    "client_secret": DEFAULT_CLIENT_SECRET,
+                    "client_id": cid,
+                    "client_secret": csec,
                     "refresh_token": refresh,
                 },
             )
@@ -179,14 +190,15 @@ class KinopubProvider(DownloadProvider):
         web_login = (login_url or "https://kino.watch/user/login").strip()
 
         # 1. Try OAuth2 password grant
+        cid, csec = self._client_creds()
         try:
             async with httpx.AsyncClient(trust_env=True, timeout=15.0) as client:
                 resp = await client.post(
                     f"{api}/oauth2/token",
                     data={
                         "grant_type": "password",
-                        "client_id": DEFAULT_CLIENT_ID,
-                        "client_secret": DEFAULT_CLIENT_SECRET,
+                        "client_id": cid,
+                        "client_secret": csec,
                         "username": username,
                         "password": password,
                     },

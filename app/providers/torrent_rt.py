@@ -421,6 +421,91 @@ class RuTrackerProvider(DownloadProvider):
                 continue
         return None
 
+    def _detect_dvd_feature_dar(self, sorted_vobs: list[Path]) -> Optional[str]:
+        """Probe a middle DVD VOB to avoid freezing a 4:3 color-bars intro DAR onto a 16:9 feature."""
+        import json as _json
+
+        if not sorted_vobs:
+            return None
+        _, ffprobe = self.resolver.require_ffmpeg()
+        env = self.resolver.subprocess_env()
+        mid_vob = sorted_vobs[len(sorted_vobs) // 2]
+        try:
+            proc = subprocess.run(
+                [
+                    str(ffprobe),
+                    "-v",
+                    "error",
+                    "-probesize",
+                    "20M",
+                    "-analyzeduration",
+                    "20M",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=display_aspect_ratio",
+                    "-of",
+                    "json",
+                    str(mid_vob),
+                ],
+                capture_output=True,
+                env=env,
+                timeout=30,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                data = _json.loads(proc.stdout.decode("utf-8", errors="replace") or "{}")
+                streams = data.get("streams") or []
+                dar = str((streams[0].get("display_aspect_ratio") if streams else "") or "").strip()
+                if re.fullmatch(r"\d+:\d+", dar) and dar != "0:1":
+                    return dar
+        except Exception:
+            pass
+
+        try:
+            proc_f = subprocess.run(
+                [
+                    str(ffprobe),
+                    "-v",
+                    "error",
+                    "-probesize",
+                    "20M",
+                    "-analyzeduration",
+                    "20M",
+                    "-select_streams",
+                    "v:0",
+                    "-read_intervals",
+                    "%+#1",
+                    "-show_frames",
+                    "-show_entries",
+                    "frame=sample_aspect_ratio,width,height",
+                    "-of",
+                    "json",
+                    str(mid_vob),
+                ],
+                capture_output=True,
+                env=env,
+                timeout=30,
+            )
+            if proc_f.returncode == 0 and proc_f.stdout:
+                data = _json.loads(proc_f.stdout.decode("utf-8", errors="replace") or "{}")
+                frames = data.get("frames") or []
+                if frames:
+                    fr = frames[0]
+                    sar = str(fr.get("sample_aspect_ratio") or "").strip()
+                    w = int(fr.get("width") or 0)
+                    h = int(fr.get("height") or 0)
+                    m = re.fullmatch(r"(\d+):(\d+)", sar)
+                    if m and w > 0 and h > 0 and int(m.group(2)) > 0:
+                        ratio = (w * int(m.group(1))) / (h * int(m.group(2)))
+                        if abs(ratio - 16 / 9) < 0.12:
+                            return "16:9"
+                        if abs(ratio - 4 / 3) < 0.08:
+                            return "4:3"
+                        return f"{round(ratio * 100)}:100"
+        except Exception:
+            pass
+        return None
+
     def _concat_dvd_vobs(
         self,
         vob_paths: list[Path],
@@ -447,6 +532,7 @@ class RuTrackerProvider(DownloadProvider):
         # Primary Path: Streaming pipe:0 MPEG-PS -> Matroska (.mkv) remux
         audio_args = self._probe_dvd_remux_audio_args(sorted_vobs[0])
         if audio_args is not None:
+            feature_dar = self._detect_dvd_feature_dar(sorted_vobs)
             temp_mkv = out_mkv.with_suffix(".mkv.part")
             temp_mkv.unlink(missing_ok=True)
             cmd_mkv = [
@@ -472,6 +558,7 @@ class RuTrackerProvider(DownloadProvider):
                 *audio_args,
                 "-avoid_negative_ts",
                 "make_zero",
+                *(["-aspect", feature_dar] if feature_dar else []),
                 "-f",
                 "matroska",
                 str(temp_mkv),

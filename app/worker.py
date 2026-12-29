@@ -430,6 +430,7 @@ class PipelineWorker:
                     None,
                     _st_cb,
                     self._cancel_event,
+                    cfg.stills_only_sharpest,
                 )
             except InterruptedError:
                 raise

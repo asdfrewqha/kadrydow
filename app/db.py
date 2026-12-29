@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -14,6 +16,10 @@ from app.models import AppSettings, ParsedCsvRow, TaskRecord
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _is_docker_posix() -> bool:
+    return os.environ.get("KADRO_DOCKER") == "1" and os.name != "nt"
 
 
 class PipelineDB:
@@ -123,10 +129,21 @@ class PipelineDB:
                 self.save_settings(settings)
                 return settings
             try:
-                return AppSettings.model_validate_json(row["value_json"])
+                settings = AppSettings.model_validate_json(row["value_json"])
             except Exception:
                 d1, d2, d3 = default_disk_paths()
-                return AppSettings(disk1_path=d1, disk2_path=d2, disk3_path=d3)
+                settings = AppSettings(disk1_path=d1, disk2_path=d2, disk3_path=d3)
+            # In Linux Docker containers sharing ./data with a Windows host, map C:\... / E:\... -> /disks/disk{1,2,3}
+            if _is_docker_posix():
+                for field_name, mount in (
+                    ("disk1_path", "/disks/disk1"),
+                    ("disk2_path", "/disks/disk2"),
+                    ("disk3_path", "/disks/disk3"),
+                ):
+                    cur = getattr(settings, field_name) or ""
+                    if re.match(r"^[A-Za-z]:[\\/]", cur) and Path(mount).is_dir():
+                        setattr(settings, field_name, mount)
+            return settings
 
     def save_settings(self, settings: AppSettings) -> AppSettings:
         with self._lock:

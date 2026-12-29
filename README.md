@@ -12,6 +12,12 @@
 * **macOS:** двойной клик по **`Install_Mac.command`** (последующие запуски: `Start_Mac.command`).
 * **Linux:** **`./install_linux.sh`** (последующие запуски: `./start_linux.sh`).
 
+### Docker Compose (Windows / macOS / Linux)
+Полностью изолированный контейнер со встроенными `Python 3.11`, `FFmpeg`, `aria2c`, `libtorrent` и `yt-dlp`:
+* Скопируйте `.env.example` → `.env` и (при необходимости) укажите пути к 3 дискам (`E:/d1`, `/Volumes/Disk1` или `/mnt/disk1`).
+* **Windows:** **`Start_Docker_Windows.bat`** (или `docker compose up -d --build`).
+* **macOS / Linux:** **`./start_docker_mac_linux.sh`** (или `docker compose up -d --build`).
+
 После запуска откроется Web GUI: `http://127.0.0.1:8780`.
 
 Встроенные стартовые CSV находятся в папке `presets/csv/`, а ваши собственные списки сохраняются в `data/csv_library/`.
