@@ -8,6 +8,7 @@ __pycache__/
 
 # Runtime state, user CSV library, encrypted vault & downloaded binaries
 # (never overwritten or wiped on code rollback)
+.env
 data/
 bin/
 logs/
