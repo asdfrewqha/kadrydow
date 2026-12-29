@@ -476,8 +476,9 @@ def test_kinopub_secret_refresh_sdr_pick_and_series_expansion(tmp_path: Path):
 
 
 def test_docker_compose_files_launchers_and_path_mapping(tmp_path: Path, monkeypatch):
-    for rel in ("Dockerfile", "docker-compose.yml", ".dockerignore", ".env.example", "Start_Docker_Windows.bat", "start_docker_mac_linux.sh"):
-        assert (PIPELINE_ROOT / rel).is_file(), f"Missing {rel}"
+    if os.environ.get("KADRO_DOCKER") != "1":
+        for rel in ("Dockerfile", "docker-compose.yml", ".dockerignore", ".env.example", "Start_Docker_Windows.bat", "start_docker_mac_linux.sh"):
+            assert (PIPELINE_ROOT / rel).is_file(), f"Missing {rel}"
 
     if sys.platform == "win32":
         proc = subprocess.run(

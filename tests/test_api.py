@@ -238,14 +238,15 @@ def test_git_deploy_status_command():
     assert "Текущая ветка" in proc.stdout
     assert "Релизные теги" in proc.stdout
     tags_proc = subprocess.run(
-        ["git", "tag", "-l"],
+        ["git", "tag", "--sort=-version:refname", "-l", "v*"],
         cwd=str(PIPELINE_ROOT),
         capture_output=True,
         text=True,
         timeout=10,
     )
-    if "v0.0.0-baseline" in (tags_proc.stdout or "").splitlines():
-        assert "v0.0.0-baseline" in proc.stdout
+    release_list = [ln.strip() for ln in (tags_proc.stdout or "").splitlines() if ln.strip()]
+    if release_list:
+        assert release_list[0] in proc.stdout
 
 
 def test_windows_batch_scripts_execute_cleanly():

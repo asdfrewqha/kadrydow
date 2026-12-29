@@ -46,6 +46,7 @@ def build_transcode_command(
             "setsar=1",
             "fps=8",
             "format=yuv420p",
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
         ]
     )
     vf = ",".join(vf_parts)
@@ -95,6 +96,8 @@ def build_transcode_command(
             "bt709",
             "-colorspace",
             "bt709",
+            "-x264-params",
+            "colorprim=bt709:transfer=bt709:colormatrix=bt709",
             "-sn",
             "-dn",
         ]
