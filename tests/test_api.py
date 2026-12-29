@@ -266,3 +266,46 @@ def test_windows_batch_scripts_execute_cleanly():
         assert proc.returncode == 0, f"{script_name} failed:\n{combined}"
         assert "was unexpected" not in combined.lower(), f"Batch syntax error in {script_name}:\n{combined}"
         assert "CHECK_OK:" in combined
+
+
+def test_import_all_presets_skips_test_dataset_and_local_generator_endpoint(tmp_path: Path):
+    from app.config import BinaryResolver
+
+    d1, d2, d3 = tmp_path / "d1", tmp_path / "d2", tmp_path / "d3"
+    app = create_app(db_path=tmp_path / "gen.db", vault_dir=tmp_path / "vault")
+    with TestClient(app) as client:
+        # import-all-presets must skip 0_Тестовый_датасет_перед_прогоном.csv
+        imp = client.post("/api/csv/import-all-presets")
+        assert imp.status_code == 200
+        files = imp.json()["files"]
+        assert not any(f.startswith("0_Тестовый_") for f in files)
+        assert "2_Сериалы_kinopub.csv" in files
+        assert "3_Общественное_достояние_США_rutracker_results_1.csv" in files
+        assert "kinogo-results (1).csv" in files
+
+        # Clear queue, configure disks, and test 1-click 8-format local test dataset generator
+        client.post("/api/queue/clear-all")
+        client.put("/api/settings", json={"disk1_path": str(d1), "disk2_path": str(d2), "disk3_path": str(d3)})
+
+        resolver = BinaryResolver()
+        if not resolver.ffmpeg or not resolver.ffprobe:
+            pytest.skip("FFmpeg/FFprobe not available")
+
+        gen = client.post("/api/test-dataset/generate?duration_sec=3")
+        assert gen.status_code == 200, gen.text
+        data = gen.json()
+        assert data["count"] == 8
+        assert data["added"] == 8
+        assert data["total_size_mb"] > 0
+        for fmeta in data["files"]:
+            assert Path(fmeta["path"]).is_file()
+            assert fmeta["size_bytes"] > 1024
+        tasks = client.get("/api/tasks").json()["tasks"]
+        assert len(tasks) == 8
+        assert all(t["provider"] == "local" for t in tasks)
+
+        # Calling generate a second time requeues cleanly instead of duplicating
+        gen2 = client.post("/api/test-dataset/generate?duration_sec=3")
+        assert gen2.status_code == 200
+        assert gen2.json()["added"] == 0
+        assert gen2.json()["requeued"] == 8

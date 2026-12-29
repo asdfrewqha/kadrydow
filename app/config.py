@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import platform
+import re
 import shutil
 import string
 import sys
@@ -11,6 +12,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.models import AppSettings
+
+_HOST_DRIVE_RE = re.compile(r"^/host_drives/([a-zA-Z])(?:/(.*))?$")
+_WIN_DRIVE_RE = re.compile(r"^([a-zA-Z]):(?:[\\/](.*))?$")
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = APP_ROOT / "data"
@@ -52,7 +56,30 @@ def default_disk_paths() -> tuple[str, str, str]:
     )
 
 
+def normalize_runtime_path(path_str: str) -> str:
+    """Normalize disk paths between native Windows (E:\\d1) and Docker Desktop (/host_drives/e/d1)."""
+    raw = (path_str or "").strip()
+    if not raw:
+        return ""
+    if is_windows():
+        m = _HOST_DRIVE_RE.match(raw.replace("\\", "/"))
+        if m:
+            letter = m.group(1).upper()
+            rest = (m.group(2) or "").replace("/", "\\").strip("\\")
+            return f"{letter}:\\{rest}" if rest else f"{letter}:\\"
+        return raw
+    m = _WIN_DRIVE_RE.match(raw)
+    if m:
+        letter = m.group(1).lower()
+        mount_root = Path(f"/host_drives/{letter}")
+        if mount_root.is_dir():
+            rest = (m.group(2) or "").replace("\\", "/").strip("/")
+            return f"/host_drives/{letter}/{rest}" if rest else f"/host_drives/{letter}"
+    return raw
+
+
 def get_disk_usage(path_str: str) -> dict[str, Any]:
+    path_str = normalize_runtime_path(path_str)
     if not path_str:
         return {"path": "", "exists": False, "free_gb": 0.0, "total_gb": 0.0, "used_percent": 0.0}
     p = Path(path_str).expanduser()
@@ -85,40 +112,57 @@ def get_disk_usage(path_str: str) -> dict[str, Any]:
 
 
 def list_system_roots() -> list[dict[str, Any]]:
-    """List mounted drives / volume roots cleanly across Windows, macOS, and Linux."""
-    roots: list[Path] = []
-    if os.environ.get("KADRO_DOCKER") == "1" or Path("/disks").is_dir():
-        for dp in ("/disks/disk1", "/disks/disk2", "/disks/disk3"):
-            p = Path(dp)
-            if p.is_dir():
-                roots.append(p)
+    """List mounted drives / volume roots cleanly across Windows, macOS, Linux, and Docker."""
+    roots: list[tuple[str, Path]] = []
+    host_drives = Path("/host_drives")
+    if not is_windows() and host_drives.is_dir():
+        try:
+            for child in sorted(host_drives.iterdir()):
+                if child.is_dir():
+                    if len(child.name) == 1 and child.name.isalpha():
+                        roots.append((f"Диск {child.name.upper()}:", child))
+                    else:
+                        roots.append((child.name, child))
+        except OSError:
+            pass
     if is_windows():
         for letter in string.ascii_uppercase:
             drive = Path(f"{letter}:\\")
             if drive.exists():
-                roots.append(drive)
+                roots.append((f"Диск {letter}:", drive))
     elif is_macos():
         volumes = Path("/Volumes")
         if volumes.is_dir():
             for item in sorted(volumes.iterdir()):
                 if item.is_dir():
-                    roots.append(item)
+                    roots.append((item.name, item))
         home = Path.home()
-        if home not in roots:
-            roots.append(home)
-        roots.append(APP_ROOT)
+        roots.append((home.name or str(home), home))
+        roots.append((APP_ROOT.name or str(APP_ROOT), APP_ROOT))
     else:
+        volumes = Path("/Volumes")
+        if volumes.is_dir():
+            try:
+                for item in sorted(volumes.iterdir()):
+                    if item.is_dir():
+                        roots.append((item.name, item))
+            except OSError:
+                pass
         for base in (Path("/mnt"), Path("/media"), Path("/run/media")):
             if base.is_dir():
-                for child in sorted(base.iterdir()):
-                    if child.is_dir():
-                        roots.append(child)
-        roots.append(Path.home())
-        roots.append(APP_ROOT)
+                try:
+                    for child in sorted(base.iterdir()):
+                        if child.is_dir():
+                            roots.append((child.name, child))
+                except OSError:
+                    pass
+        home = Path.home()
+        roots.append((home.name or str(home), home))
+        roots.append((APP_ROOT.name or str(APP_ROOT), APP_ROOT))
 
     seen: set[str] = set()
     result: list[dict[str, Any]] = []
-    for root in roots:
+    for display_name, root in roots:
         key = str(root)
         if key in seen:
             continue
@@ -126,7 +170,7 @@ def list_system_roots() -> list[dict[str, Any]]:
         usage = get_disk_usage(key)
         result.append(
             {
-                "name": root.name or key,
+                "name": display_name or root.name or key,
                 "path": key,
                 "free_gb": usage["free_gb"],
                 "total_gb": usage["total_gb"],
@@ -138,8 +182,10 @@ def list_system_roots() -> list[dict[str, Any]]:
 
 def browse_directory(path_str: str = "") -> dict[str, Any]:
     """Browse directories for the GUI disk/folder picker."""
+    path_str = normalize_runtime_path(path_str)
     if not path_str:
-        return {"current": "", "parent": "", "entries": list_system_roots(), "roots": list_system_roots()}
+        roots = list_system_roots()
+        return {"current": "", "parent": "", "entries": roots, "roots": roots}
 
     target = Path(path_str).expanduser()
     if not target.exists() or not target.is_dir():

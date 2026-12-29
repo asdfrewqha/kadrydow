@@ -270,18 +270,27 @@ def _extract_source(row: dict[str, str], columns: list[str], schema: str) -> dic
             val = _norm(row.get(col))
             if val.startswith("http") and "kinopoisk.ru" not in val.lower():
                 prov: ProviderName = "generic"
+                sid = _norm(row.get("ID источника") or row.get("source_id"))
                 vl = val.lower()
                 if "kino.watch" in vl or "kinopub" in vl:
                     prov = "kinopub"
+                    if not sid:
+                        m = re.search(r"/view/(\d+)", val)
+                        if m:
+                            sid = m.group(1)
                 elif "rutracker" in vl:
                     prov = "rutracker"
+                    if not sid:
+                        m = re.search(r"[?&]t=(\d+)", val)
+                        if m:
+                            sid = m.group(1)
                 elif "kinogo" in vl:
                     prov = "kinogo"
                 st = _norm(row.get("Статус") or row.get("status"))
                 has_st = "Статус" in row or "status" in row
                 return {
                     "provider": prov,
-                    "source_id": "",
+                    "source_id": sid,
                     "source_url": val,
                     "status_raw": st,
                     "candidate_title": "",

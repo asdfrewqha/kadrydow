@@ -9,11 +9,17 @@ fi
 
 if [[ ! -f ".env" && -f ".env.example" ]]; then
   cp .env.example .env
-  echo "Создан файл .env из .env.example (при необходимости отредактируйте пути к дискам)."
+  echo "Создан файл .env из .env.example."
 fi
 
-echo "Запускаю KadroPipeline в Docker Compose..."
-docker compose up -d --build
+OS_NAME="$(uname -s)"
+OVERRIDE_FILE="docker-compose.linux.yml"
+if [[ "${OS_NAME}" == "Darwin" ]]; then
+  OVERRIDE_FILE="docker-compose.mac.yml"
+fi
+
+echo "Запускаю KadroPipeline в Docker Compose (${OVERRIDE_FILE})..."
+docker compose -f docker-compose.yml -f "${OVERRIDE_FILE}" up -d --build
 
 PORT="8780"
 if [[ -f ".env" ]]; then

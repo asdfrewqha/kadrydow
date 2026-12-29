@@ -27,11 +27,13 @@ from app.config import (
     browse_directory,
     get_disk_usage,
     list_system_roots,
+    normalize_runtime_path,
     sanitize_filename,
 )
 from app.csv_parser import parse_csv_bytes, parse_csv_file
 from app.db import PipelineDB
 from app.media.installer import install_all_components
+from app.media.test_dataset import generate_local_test_dataset
 from app.models import (
     BrowserCookieImportRequest,
     CredentialSaveRequest,
@@ -307,7 +309,7 @@ def create_app(
         await worker.pause()
         db.close()
 
-    app = FastAPI(title="KadroPipeline", version="2.3.2", lifespan=lifespan)
+    app = FastAPI(title="KadroPipeline", version="2.4.0", lifespan=lifespan)
     app.state.db = db
     app.state.vault = vault
     app.state.worker = worker
@@ -423,7 +425,7 @@ def create_app(
 
     @app.post("/api/fs/mkdir")
     async def api_fs_mkdir(req: MkdirRequest):
-        base = Path(req.path).expanduser().resolve()
+        base = Path(normalize_runtime_path(req.path)).expanduser().resolve()
         if not base.is_dir():
             raise HTTPException(status_code=400, detail="Родительская папка не найдена")
         folder_name = sanitize_filename(req.name)
@@ -444,6 +446,8 @@ def create_app(
         current = db.get_settings()
         updated_data = current.model_dump()
         for k, v in patch.model_dump(exclude_none=True).items():
+            if k in ("disk1_path", "disk2_path", "disk3_path") and isinstance(v, str) and v.strip():
+                v = normalize_runtime_path(v)
             updated_data[k] = v
         updated = current.__class__.model_validate(updated_data)
         db.save_settings(updated)
@@ -709,6 +713,8 @@ def create_app(
         imported_files: list[str] = []
         if PRESETS_CSV_DIR.is_dir():
             for p in sorted(PRESETS_CSV_DIR.glob("*.csv")):
+                if p.name.startswith("0_Тестовый_"):
+                    continue
                 preview, rows = parse_csv_file(p, settings=cfg)
                 selected = [r for r in rows if r.classification in allowed]
                 batch_id = db.create_batch(p.name, preview.detected_schema, preview.total_rows, len(selected))
@@ -724,6 +730,62 @@ def create_app(
             "files": imported_files,
             "added": total_added,
             "skipped": total_skipped,
+            "counts": db.task_counts(),
+        }
+
+    @app.post("/api/test-dataset/generate")
+    async def api_generate_test_dataset(duration_sec: float = Query(default=6.0, ge=3.0, le=15.0)):
+        cfg = db.get_settings()
+        d1_str = normalize_runtime_path(cfg.disk1_path)
+        if not d1_str:
+            raise HTTPException(status_code=400, detail="Сначала выберите Диск 1 в Шаге 1.")
+        resolver = BinaryResolver(cfg)
+        if not resolver.ffmpeg or not resolver.ffprobe:
+            raise HTTPException(
+                status_code=400,
+                detail="FFmpeg/FFprobe не найдены. Нажмите «Установить» в шапке.",
+            )
+        try:
+            files_meta, rows = await asyncio.to_thread(
+                generate_local_test_dataset,
+                Path(d1_str),
+                resolver,
+                duration_sec,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Ошибка генерации тестового набора: {exc}")
+
+        added = 0
+        requeued = 0
+        for r in rows:
+            existing = db.get_task_by_item_id(r.item_id)
+            if existing is not None:
+                db.update_task(
+                    existing.id,
+                    stage="queued",
+                    download_progress=100.0,
+                    transcode_progress=0.0,
+                    stills_progress=0.0,
+                    error="",
+                    retries=0,
+                    source_deleted=False,
+                    message=r.reason,
+                )
+                requeued += 1
+            else:
+                a, _ = db.add_tasks_from_csv([r], skip_already_completed=False)
+                added += a
+
+        total_mb = round(sum(float(f["size_mb"]) for f in files_meta), 2)
+        await ws_hub.broadcast({"type": "queue_state", "state": worker.state_dict()})
+        return {
+            "ok": True,
+            "disk1_path": d1_str,
+            "total_size_mb": total_mb,
+            "count": len(files_meta),
+            "added": added,
+            "requeued": requeued,
+            "files": files_meta,
             "counts": db.task_counts(),
         }
 

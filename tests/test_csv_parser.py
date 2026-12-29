@@ -102,3 +102,19 @@ def test_csv_bare_cr_and_rejects_binary_or_torrent():
     with pytest.raises(ValueError) as exc:
         parse_csv_bytes(fake_torrent, filename="CHARADE.csv")
     assert ".torrent" in str(exc.value).lower()
+
+
+def test_preflight_test_dataset_csv():
+    path = PRESETS_CSV_DIR / "0_Тестовый_датасет_перед_прогоном.csv"
+    assert path.is_file(), f"Missing pre-flight test CSV: {path}"
+    preview, rows = parse_csv_file(path)
+    assert preview.total_rows == 12
+    assert preview.counts["actionable"] == 12
+    assert {r.provider for r in rows} == {"kinogo", "rutracker", "kinopub"}
+    rt_charade = next(r for r in rows if r.certificate_number == "221056512")
+    assert rt_charade.provider == "rutracker"
+    assert rt_charade.source_id == "1820465"
+    kp_series = next(r for r in rows if r.certificate_number == "214006625")
+    assert kp_series.provider == "kinopub"
+    assert kp_series.source_id == "75739"
+    assert kp_series.is_series is True

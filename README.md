@@ -14,12 +14,12 @@
 
 ### Docker Compose (Windows / macOS / Linux)
 Полностью изолированный контейнер со встроенными `Python 3.11`, `FFmpeg`, `aria2c`, `libtorrent` и `yt-dlp`:
-* Скопируйте `.env.example` → `.env` и (при необходимости) укажите пути к 3 дискам (`E:/d1`, `/Volumes/Disk1` или `/mnt/disk1`).
-* **Windows:** **`Start_Docker_Windows.bat`** (или `docker compose up -d --build`).
-* **macOS / Linux:** **`./start_docker_mac_linux.sh`** (или `docker compose up -d --build`).
+* **Windows:** **`Start_Docker_Windows.bat`** (подключает диски хоста в `/host_drives/c..` — без ручного проброса путей в `.env`).
+* **macOS / Linux:** **`./start_docker_mac_linux.sh`** (подключает `/Volumes` на macOS или `/mnt` + `/media` на Linux).
+* Нативный запуск (`Start_Windows.bat` / `Start_Mac.command`) видит **все** локальные, внешние и сетевые диски системы напрямую.
 
 После запуска откроется Web GUI: `http://127.0.0.1:8780`.
 
-Встроенные стартовые CSV находятся в папке `presets/csv/`, а ваши собственные списки сохраняются в `data/csv_library/`.
+Встроенные стартовые CSV находятся в папке `presets/csv/` (включая `0_Тестовый_датасет_перед_прогоном.csv`), а ваши собственные списки сохраняются в `data/csv_library/`.
 
-Подробное руководство оператора и работа с ветками GitHub (раскатка / откат) — в **[ИНСТРУКЦИЯ.md](ИНСТРУКЦИЯ.md)**.
+Подробное руководство оператора, работа с ветками GitHub (раскатка / откат) — в **[ИНСТРУКЦИЯ.md](ИНСТРУКЦИЯ.md)**; разбор тестового датасета, размеров и форматов — в **[ТЕСТОВЫЙ_ДАТАСЕТ.md](ТЕСТОВЫЙ_ДАТАСЕТ.md)**.

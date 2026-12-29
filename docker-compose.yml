@@ -9,12 +9,6 @@ services:
       - "127.0.0.1:${KADRO_PORT:-8780}:8780"
     environment:
       - KADRO_DOCKER=1
-      - KADRO_DEFAULT_DISK1=/disks/disk1
-      - KADRO_DEFAULT_DISK2=/disks/disk2
-      - KADRO_DEFAULT_DISK3=/disks/disk3
       - TZ=${TZ:-UTC}
     volumes:
       - ./data:/app/data
-      - ${DISK1_HOST_PATH:-./data/storage/disk1_sources}:/disks/disk1
-      - ${DISK2_HOST_PATH:-./data/storage/disk2_transcoded}:/disks/disk2
-      - ${DISK3_HOST_PATH:-./data/storage/disk3_stills}:/disks/disk3

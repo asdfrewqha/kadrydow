@@ -4,10 +4,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONUTF8=1 \
     PIP_NO_CACHE_DIR=1 \
-    KADRO_DOCKER=1 \
-    KADRO_DEFAULT_DISK1=/disks/disk1 \
-    KADRO_DEFAULT_DISK2=/disks/disk2 \
-    KADRO_DEFAULT_DISK3=/disks/disk3
+    KADRO_DOCKER=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
@@ -32,9 +29,9 @@ COPY static ./static
 COPY presets ./presets
 COPY scripts ./scripts
 COPY tests ./tests
-COPY README.md ИНСТРУКЦИЯ.md ./
+COPY README.md ИНСТРУКЦИЯ.md ТЕСТОВЫЙ_ДАТАСЕТ.md ./
 
-RUN mkdir -p /app/data /app/logs /app/tmp /disks/disk1 /disks/disk2 /disks/disk3
+RUN mkdir -p /app/data /app/logs /app/tmp
 
 EXPOSE 8780
 
