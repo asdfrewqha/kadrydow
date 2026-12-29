@@ -20,12 +20,12 @@ exit /b 1
 
 :copy_env
 copy /Y ".env.example" ".env" >nul
-echo Создан файл .env из .env.example (при необходимости укажите пути к дискам).
+echo Создан файл .env из .env.example.
 goto run_compose
 
 :run_compose
-echo Запускаю KadroPipeline в Docker Compose...
-docker compose up -d --build
+echo Запускаю KadroPipeline в Docker Compose (с доступом к дискам хоста)...
+docker compose -f docker-compose.yml -f docker-compose.windows.yml up -d --build
 if errorlevel 1 goto compose_err
 echo Готово! Открываю http://127.0.0.1:8780 ...
 start "" "http://127.0.0.1:8780"

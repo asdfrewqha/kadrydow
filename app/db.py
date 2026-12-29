@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from app.config import DB_PATH, default_disk_paths
+from app.config import DB_PATH, default_disk_paths, normalize_runtime_path
 from app.models import AppSettings, ParsedCsvRow, TaskRecord
 
 
@@ -133,16 +133,14 @@ class PipelineDB:
             except Exception:
                 d1, d2, d3 = default_disk_paths()
                 settings = AppSettings(disk1_path=d1, disk2_path=d2, disk3_path=d3)
-            # In Linux Docker containers sharing ./data with a Windows host, map C:\... / E:\... -> /disks/disk{1,2,3}
-            if _is_docker_posix():
-                for field_name, mount in (
-                    ("disk1_path", "/disks/disk1"),
-                    ("disk2_path", "/disks/disk2"),
-                    ("disk3_path", "/disks/disk3"),
-                ):
-                    cur = getattr(settings, field_name) or ""
-                    if re.match(r"^[A-Za-z]:[\\/]", cur) and Path(mount).is_dir():
-                        setattr(settings, field_name, mount)
+            # Normalize saved disk paths across native Windows and Docker Desktop (/host_drives/<letter>)
+            defaults = default_disk_paths()
+            for idx, field_name in enumerate(("disk1_path", "disk2_path", "disk3_path")):
+                cur = (getattr(settings, field_name) or "").strip()
+                if cur in ("/disks/disk1", "/disks/disk2", "/disks/disk3") and not Path(cur).is_dir():
+                    setattr(settings, field_name, defaults[idx])
+                elif cur:
+                    setattr(settings, field_name, normalize_runtime_path(cur))
             return settings
 
     def save_settings(self, settings: AppSettings) -> AppSettings:

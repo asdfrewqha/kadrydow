@@ -1,0 +1,5 @@
+services:
+  kadro:
+    volumes:
+      - /mnt:/mnt
+      - /media:/media
