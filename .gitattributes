@@ -9,3 +9,6 @@
 *.css text eol=lf
 *.js text eol=lf
 *.bat text eol=crlf
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+.env.example text eol=lf
