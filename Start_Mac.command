@@ -1,21 +1,18 @@
-#!/usr/bin/env zsh
+#!/usr/bin/env bash
 set -euo pipefail
-cd "${0:A:h}"
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [[ ! -x ".venv/bin/python" ]]; then
-  echo "Окружение ещё не настроено — запускаю автоматический установщик..."
-  exec ./Install_Mac.command
+export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.docker/bin:/Applications/Docker.app/Contents/Resources/bin:/Applications/OrbStack.app/Contents/MacOS/xbin:${PATH}"
+
+if [[ "${1:-}" == "--check" ]]; then
+  bash -n "${BASH_SOURCE[0]}"
+  bash -n "./start_docker_mac_linux.sh"
+  echo "CHECK_OK: Start_Mac.command syntax valid"
+  exit 0
 fi
 
-if [[ ! -x "bin/ffmpeg" ]]; then
-  echo "FFmpeg не найден в ./bin/ — докачиваю компоненты..."
-  .venv/bin/python -m app.bootstrap || true
-  xattr -cr bin 2>/dev/null || true
+if command -v xattr >/dev/null 2>&1; then
+  xattr -cr Start_Mac.command start_docker_mac_linux.sh deploy_mac_linux.sh 2>/dev/null || true
 fi
 
-PORT=8780
-URL="http://127.0.0.1:${PORT}"
-.venv/bin/python -m app.port_guard --port "${PORT}" || true
-echo "Запускаю KadroPipeline на ${URL} ..."
-(sleep 2; open "${URL}") &
-exec .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port "${PORT}"
+exec bash ./start_docker_mac_linux.sh "$@"

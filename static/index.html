@@ -1,15 +1,15 @@
 <!doctype html>
-<html lang="ru">
+<html lang="ru" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>KadroPipeline — Автоматический конвейер фильмов</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3.0.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=3.1.0" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="logo">KP</div>
+      <div class="logo" aria-hidden="true">KP</div>
       <div>
         <div class="brand-title">KadroPipeline</div>
         <div class="brand-sub" id="gitBadge">Версия: проверка...</div>
@@ -17,6 +17,11 @@
     </div>
 
     <div class="header-pills">
+      <div class="pill" id="wsPill" title="Подключение живых обновлений WebSocket">
+        <span class="dot warn" id="wsDot"></span>
+        <span id="wsLabel">Подключение...</span>
+      </div>
+
       <div class="pill" id="ffmpegPill">
         <span class="dot" id="ffmpegDot"></span>
         <span id="ffmpegLabel">Компоненты...</span>
@@ -31,215 +36,338 @@
     </div>
 
     <div class="header-actions">
+      <button class="btn btn-secondary btn-sm" id="toggleSetupBtn" type="button" aria-expanded="true">⚙ Настройка ▴</button>
+      <button class="btn btn-secondary btn-icon" id="themeToggleBtn" type="button" title="Переключить тему" aria-label="Переключить тему">☀</button>
       <button class="btn btn-primary" id="startQueueBtn" type="button">▶ Запустить очередь</button>
       <button class="btn btn-warning hidden" id="pauseQueueBtn" type="button">⏸ Пауза</button>
     </div>
   </header>
 
-  <div class="alert-banner hidden" id="globalAlert">
+  <div class="alert-banner alert-warn hidden" id="globalAlert" role="alert">
     <span id="globalAlertText"></span>
-    <button class="btn-mini" id="closeAlertBtn" type="button">✕</button>
+    <button class="btn-mini" id="closeAlertBtn" type="button" aria-label="Закрыть предупреждение">✕</button>
   </div>
 
   <main class="container">
-    <!-- Quick Setup Wizard Tabs -->
-    <section class="step-grid">
-      <!-- Step 1: 3 Disks -->
-      <article class="card">
-        <div class="card-head">
-          <span class="step-num">1</span>
-          <h2>Три диска и правила обработки</h2>
+    <!-- Live Pipeline Overview Strip -->
+    <section class="pipeline-strip card" aria-label="Сводка конвейера">
+      <div class="pipe-steps">
+        <button type="button" class="pipe-step" data-pipe-stage="queued">
+          <span class="pipe-label">В очереди</span>
+          <strong class="pipe-count" id="pipeQueuedCount">0</strong>
+        </button>
+        <span class="pipe-arrow" aria-hidden="true">→</span>
+        <button type="button" class="pipe-step pipe-info" data-pipe-stage="downloading">
+          <span class="pipe-label">Диск 1 · Загрузка</span>
+          <strong class="pipe-count" id="pipeDownloadCount">0</strong>
+        </button>
+        <span class="pipe-arrow" aria-hidden="true">→</span>
+        <button type="button" class="pipe-step pipe-info" data-pipe-stage="downloaded,transcoding">
+          <span class="pipe-label">Диск 2 · 480p 8fps</span>
+          <strong class="pipe-count" id="pipeTranscodeCount">0</strong>
+        </button>
+        <span class="pipe-arrow" aria-hidden="true">→</span>
+        <button type="button" class="pipe-step pipe-info" data-pipe-stage="transcoded,extracting,cleaning">
+          <span class="pipe-label">Диск 3 · Стиллы</span>
+          <strong class="pipe-count" id="pipeStillsCount">0</strong>
+        </button>
+        <span class="pipe-arrow" aria-hidden="true">→</span>
+        <button type="button" class="pipe-step pipe-ok" data-pipe-stage="completed">
+          <span class="pipe-label">Готово</span>
+          <strong class="pipe-count" id="pipeDoneCount">0</strong>
+        </button>
+        <button type="button" class="pipe-step pipe-err" data-pipe-stage="failed">
+          <span class="pipe-label">Ошибки</span>
+          <strong class="pipe-count" id="pipeFailedCount">0</strong>
+        </button>
+      </div>
+      <div class="pipe-overall">
+        <div class="progress-wrap progress-lg">
+          <div class="progress-bar done" id="pipeOverallFill"></div>
         </div>
-
-        <div class="disk-row">
-          <label>Диск 1 — Исходники (удаляется после обработки)</label>
-          <div class="input-group">
-            <input type="text" id="disk1Input" placeholder="Выберите папку / том..." />
-            <button class="btn btn-secondary" type="button" data-pick="disk1">Обзор...</button>
-          </div>
-          <div class="disk-meta" id="disk1Meta"></div>
-        </div>
-
-        <div class="disk-row">
-          <label>Диск 2 — Сжатие 480p · 8fps · H.264 · AAC 48kHz Mono</label>
-          <div class="input-group">
-            <input type="text" id="disk2Input" placeholder="Выберите папку / том..." />
-            <button class="btn btn-secondary" type="button" data-pick="disk2">Обзор...</button>
-          </div>
-          <div class="disk-meta" id="disk2Meta"></div>
-        </div>
-
-        <div class="disk-row">
-          <label>Диск 3 — Стиллы (плоская папка .webp + catalog.json)</label>
-          <div class="input-group">
-            <input type="text" id="disk3Input" placeholder="Выберите папку / том..." />
-            <button class="btn btn-secondary" type="button" data-pick="disk3">Обзор...</button>
-          </div>
-          <div class="disk-meta" id="disk3Meta"></div>
-        </div>
-
-        <div class="toggles">
-          <label class="toggle"><input type="checkbox" id="chkDeleteSource" /> Удалять исходник с Диска 1 сразу после обработки</label>
-          <label class="toggle"><input type="checkbox" id="chkTonemapHdr" /> HDR → SDR (автоматически для совместимости)</label>
-          <label class="toggle"><input type="checkbox" id="chkOverwrite" /> Перезаписывать уже готовые файлы (откл. дедуп)</label>
-          <label class="toggle"><input type="checkbox" id="chkOnlySharpest" /> Сохранять на Диск 3 только 1 самый резкий кадр на план (без c1/c2/c3 дублей)</label>
-          <label class="toggle"><input type="checkbox" id="chkContactSheets" /> Создавать обзорные листы contact-sheet-*.jpg на Диске 3</label>
-          <label class="toggle"><input type="checkbox" id="chkVpnGuard" /> Стоп-кран очереди без активного VPN</label>
-        </div>
-
-        <div class="timeouts-grid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; margin-top:10px;">
-          <label style="display:flex; flex-direction:column; gap:4px; font-size:12px;">
-            <span class="muted">Параллельных загрузок (1–8)</span>
-            <input type="number" id="parallelDownloadsInput" min="1" max="8" value="2" />
-          </label>
-          <label style="display:flex; flex-direction:column; gap:4px; font-size:12px;">
-            <span class="muted">Таймаут загрузки (мин)</span>
-            <input type="number" id="dlTimeoutMinInput" min="1" max="480" value="30" />
-          </label>
-          <label style="display:flex; flex-direction:column; gap:4px; font-size:12px;">
-            <span class="muted">Таймаут зависания (мин)</span>
-            <input type="number" id="stallTimeoutMinInput" min="1" max="60" value="3" />
-          </label>
-          <label style="display:flex; flex-direction:column; gap:4px; font-size:12px;">
-            <span class="muted">Таймаут сжатия/стиллов (мин)</span>
-            <input type="number" id="procTimeoutMinInput" min="1" max="480" value="45" />
-          </label>
-        </div>
-
-        <div class="card-footer">
-          <button class="btn btn-secondary" id="rememberHomeIpBtn" type="button">Запомнить IP без VPN</button>
-          <button class="btn btn-primary" id="saveSettingsBtn" type="button">Сохранить настройки</button>
-        </div>
-      </article>
-
-      <!-- Step 2: Auth & Cookies -->
-      <article class="card">
-        <div class="card-head">
-          <span class="step-num">2</span>
-          <h2>Площадки, API и Cookies</h2>
-          <span class="vault-badge" id="vaultBadge">Шифрование</span>
-        </div>
-
-        <p class="muted">
-          Все токены, логины и cookies хранятся зашифровано локально. Можно войти через API или
-          открыть сайт в браузере и подхватить cookies в один клик.
-        </p>
-
-        <div id="providersList" class="providers-list"></div>
-      </article>
+        <span class="pipe-overall-lbl" id="pipeOverallLabel">Очередь пуста</span>
+      </div>
     </section>
 
-    <!-- Step 3: CSV Upload & Audit -->
-    <section class="card">
-      <div class="card-head">
-        <span class="step-num">3</span>
-        <h2>Загрузка CSV-списка фильмов или сериалов</h2>
-      </div>
+    <!-- Collapsed Setup Summary Bar -->
+    <div class="setup-collapsed-bar hidden" id="setupCollapsedBar">
+      <div class="setup-summary-text" id="setupSummaryText">Диски не настроены</div>
+      <button class="btn btn-secondary btn-sm" id="expandSetupBtn" type="button">Развернуть настройку ▾</button>
+    </div>
 
-      <div class="csv-layout">
-        <div class="dropzone" id="csvDropzone">
-          <input type="file" id="csvFileInput" accept=".csv,.torrent" multiple hidden />
-          <div class="drop-icon">📄</div>
-          <div class="drop-title">Перетащите сюда .csv список ИЛИ .torrent файлы (можно пачкой)</div>
-          <div class="drop-sub">Для .torrent номер ПУ и фильм автоматически подтянутся из стартовых списков по ID раздачи</div>
-        </div>
+    <!-- Collapsible Setup Workspace (Steps 1–3) -->
+    <div id="setupWorkspace" class="setup-workspace">
+      <section class="step-grid">
+        <!-- Step 1: 3 Disks & Encoding Rules -->
+        <article class="card" id="settingsCard">
+          <div class="card-head">
+            <span class="step-num">1</span>
+            <h2>Три диска и правила обработки</h2>
+            <span class="tag warn hidden" id="settingsDirtyBadge">Есть несохранённые изменения</span>
+          </div>
 
-        <div class="workspace-csvs">
-          <div class="mini-head" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-            <span>Вшитые стартовые списки:</span>
-            <div style="display:flex; gap:6px; flex-wrap:wrap;">
-              <button class="btn-mini" id="genTestDatasetBtn" type="button" title="Создать на Диске 1 локальный тестовый набор из 8 форматов кино (HDR, DVD VOB, 576i, AVI, 2.40:1, WebM, немое кино) и поставить в очередь">🧪 Тест 8 форматов</button>
-              <button class="btn-mini" id="importAllPresetsBtn" type="button">⚡ Добавить все в очередь</button>
+          <div class="disk-row">
+            <label for="disk1Input">Диск 1 — Исходники (удаляется после обработки)</label>
+            <div class="input-group">
+              <input type="text" id="disk1Input" placeholder="Выберите папку / том..." />
+              <button class="btn btn-secondary" type="button" data-pick="disk1">Обзор...</button>
             </div>
+            <div class="disk-meta" id="disk1Meta"></div>
           </div>
-          <div id="builtinCsvList" class="csv-chips"></div>
-          <div class="mini-head" style="margin-top:12px;">Добавленные вами списки (сохраняются):</div>
-          <div id="userCsvList" class="csv-chips"></div>
-        </div>
-      </div>
 
-      <div id="csvPreviewBox" class="preview-box hidden">
-        <div class="preview-head">
-          <div>
-            <strong id="prevFileName"></strong>
-            <span class="tag" id="prevSchemaTag"></span>
+          <div class="disk-row">
+            <label for="disk2Input">Диск 2 — Сжатие 480p · 8fps · H.264 · AAC 48kHz Mono</label>
+            <div class="input-group">
+              <input type="text" id="disk2Input" placeholder="Выберите папку / том..." />
+              <button class="btn btn-secondary" type="button" data-pick="disk2">Обзор...</button>
+            </div>
+            <div class="disk-meta" id="disk2Meta"></div>
           </div>
-          <button class="btn-mini" id="closePreviewBtn" type="button">Скрыть</button>
+
+          <div class="disk-row">
+            <label for="disk3Input">Диск 3 — Стиллы (плоская папка .webp + catalog.json)</label>
+            <div class="input-group">
+              <input type="text" id="disk3Input" placeholder="Выберите папку / том..." />
+              <button class="btn btn-secondary" type="button" data-pick="disk3">Обзор...</button>
+            </div>
+            <div class="disk-meta" id="disk3Meta"></div>
+          </div>
+
+          <div class="toggles">
+            <label class="toggle"><input type="checkbox" id="chkDeleteSource" /> Удалять исходник с Диска 1 после обработки</label>
+            <label class="toggle"><input type="checkbox" id="chkTonemapHdr" /> HDR → SDR (для совместимости)</label>
+            <label class="toggle"><input type="checkbox" id="chkOverwrite" /> Перезаписывать готовые файлы (откл. дедуп)</label>
+            <label class="toggle"><input type="checkbox" id="chkOnlySharpest" /> Диск 3: только 1 самый резкий кадр на план</label>
+            <label class="toggle"><input type="checkbox" id="chkContactSheets" /> Обзорные листы contact-sheet-*.jpg</label>
+            <label class="toggle"><input type="checkbox" id="chkVpnGuard" /> Стоп-кран очереди без активного VPN</label>
+          </div>
+
+          <div class="params-grid">
+            <label class="field-compact">
+              <span>Параллельных загрузок</span>
+              <input type="number" id="parallelDownloadsInput" min="1" max="8" value="2" />
+            </label>
+            <label class="field-compact">
+              <span>Таймаут загрузки (мин)</span>
+              <input type="number" id="dlTimeoutMinInput" min="1" max="480" value="30" />
+            </label>
+            <label class="field-compact">
+              <span>Зависание (мин)</span>
+              <input type="number" id="stallTimeoutMinInput" min="1" max="60" value="3" />
+            </label>
+            <label class="field-compact">
+              <span>Сжатие/стиллы (мин)</span>
+              <input type="number" id="procTimeoutMinInput" min="1" max="480" value="45" />
+            </label>
+          </div>
+
+          <details class="advanced-details">
+            <summary>⚙ Расширенные параметры видео и стиллов</summary>
+            <div class="params-grid advanced-grid">
+              <label class="field-compact">
+                <span>Видео CRF (18–40)</span>
+                <input type="number" id="videoCrfInput" min="18" max="40" value="28" />
+              </label>
+              <label class="field-compact">
+                <span>Порог сцен (0.06–0.94)</span>
+                <input type="number" id="sceneThresholdInput" min="0.06" max="0.94" step="0.01" value="0.30" />
+              </label>
+              <label class="field-compact">
+                <span>Макс. ширина стилла</span>
+                <input type="number" id="stillsMaxWidthInput" min="0" max="7680" step="10" value="1920" />
+              </label>
+              <label class="field-compact">
+                <span>Длина чанка (сек)</span>
+                <input type="number" id="chunkSecondsInput" min="30" max="600" value="300" />
+              </label>
+              <label class="field-compact">
+                <span>Повторов при ошибке</span>
+                <input type="number" id="maxRetriesInput" min="0" max="10" value="3" />
+              </label>
+            </div>
+            <div class="toggles advanced-toggles">
+              <label class="toggle"><input type="checkbox" id="chkPreferSdr" checked /> Предпочитать SDR-потоки</label>
+              <label class="toggle"><input type="checkbox" id="chkAutoExpandSeries" checked /> Авторазбиение сериалов на серии</label>
+            </div>
+            <div class="advanced-actions">
+              <button class="btn btn-secondary btn-sm" id="flattenDisk3Btn" type="button">
+                🧹 Выровнять старые папки chunk-* на Диске 3
+              </button>
+            </div>
+          </details>
+
+          <div class="card-footer">
+            <button class="btn btn-secondary" id="rememberHomeIpBtn" type="button">Запомнить IP без VPN</button>
+            <button class="btn btn-secondary hidden" id="resetSettingsBtn" type="button">Сбросить</button>
+            <button class="btn btn-primary" id="saveSettingsBtn" type="button">Сохранить настройки</button>
+          </div>
+        </article>
+
+        <!-- Step 2: Auth & Cookies -->
+        <article class="card">
+          <div class="card-head">
+            <span class="step-num">2</span>
+            <h2>Площадки, API и Cookies</h2>
+            <span class="vault-badge" id="vaultBadge">Шифрование</span>
+          </div>
+
+          <p class="muted">
+            Токены, логины и cookies хранятся локально в зашифрованном виде. Войдите через отдельное окно браузера,
+            логин/пароль или загрузите <code>cookies.txt</code>.
+          </p>
+
+          <div id="providersList" class="providers-list"></div>
+        </article>
+      </section>
+
+      <!-- Step 3: CSV Upload & Audit -->
+      <section class="card">
+        <div class="card-head">
+          <span class="step-num">3</span>
+          <h2>Загрузка CSV-списка фильмов или сериалов</h2>
         </div>
-        <div class="stat-grid" id="prevStats"></div>
-        <div class="preview-actions">
-          <label class="toggle"><input type="checkbox" id="chkIncludeNeedsCheck" checked /> Включать строки со статусом «проверить / вероятно»</label>
-          <label class="toggle"><input type="checkbox" id="chkSkipCompleted" checked /> Сразу пропускать уже готовые на Дисках 2 и 3</label>
-          <button class="btn btn-primary" id="importCsvBtn" type="button">Добавить в очередь</button>
+
+        <div class="csv-layout">
+          <div class="dropzone" id="csvDropzone" role="button" tabindex="0" aria-label="Загрузить CSV или torrent файлы">
+            <input type="file" id="csvFileInput" accept=".csv,.torrent" multiple hidden />
+            <div class="drop-icon" aria-hidden="true">📄</div>
+            <div class="drop-title">Перетащите сюда .csv список ИЛИ .torrent файлы</div>
+            <div class="drop-sub">Для .torrent номер ПУ и фильм автоматически подтянутся из стартовых списков по ID раздачи</div>
+          </div>
+
+          <div class="workspace-csvs">
+            <div class="mini-head-row">
+              <span class="mini-head-title">Вшитые стартовые списки:</span>
+              <div class="btn-row">
+                <button class="btn-mini" id="genTestDatasetBtn" type="button" title="Создать на Диске 1 тестовый набор из 8 форматов кино">🧪 Тест 8 форматов</button>
+                <button class="btn-mini" id="importAllPresetsBtn" type="button">⚡ Добавить все</button>
+              </div>
+            </div>
+            <div id="builtinCsvList" class="csv-chips"></div>
+            <div class="mini-head-title spaced-top">Добавленные вами списки:</div>
+            <div id="userCsvList" class="csv-chips"></div>
+          </div>
         </div>
-      </div>
-    </section>
+
+        <div id="csvPreviewBox" class="preview-box hidden">
+          <div class="preview-head">
+            <div>
+              <strong id="prevFileName"></strong>
+              <span class="tag" id="prevSchemaTag"></span>
+            </div>
+            <button class="btn-mini" id="closePreviewBtn" type="button">Скрыть</button>
+          </div>
+          <div class="stat-grid" id="prevStats"></div>
+
+          <div class="modal-tabs" id="prevSampleTabs" role="tablist">
+            <button type="button" class="tab active" data-prev-tab="ready">Готовые</button>
+            <button type="button" class="tab" data-prev-tab="non_video">Аудио</button>
+            <button type="button" class="tab" data-prev-tab="skipped">Без ссылок</button>
+            <button type="button" class="tab" data-prev-tab="invalid">Ошибки ПУ</button>
+          </div>
+          <div class="mini-table-wrap" id="prevSamplesWrap"></div>
+
+          <div class="preview-actions">
+            <div class="preview-toggles">
+              <label class="toggle"><input type="checkbox" id="chkIncludeNeedsCheck" checked /> Включать «проверить / вероятно»</label>
+              <label class="toggle"><input type="checkbox" id="chkSkipCompleted" checked /> Пропускать готовые на Дисках 2 и 3</label>
+            </div>
+            <button class="btn btn-primary" id="importCsvBtn" type="button">Добавить в очередь</button>
+          </div>
+        </div>
+      </section>
+    </div>
 
     <!-- Queue Section -->
     <section class="card">
       <div class="queue-header">
-        <div class="card-head" style="margin:0;">
+        <div class="card-head card-head-inline">
           <h2>Очередь обработки</h2>
           <span class="queue-summary" id="queueSummary">0 задач</span>
         </div>
         <div class="queue-controls">
           <input type="file" id="torrentFilesInput" accept=".torrent" multiple hidden />
-          <button class="btn btn-secondary" id="uploadTorrentsBtn" type="button" title="Загрузить [rutracker.org].t*.torrent файлы напрямую">🧲 Загрузить .torrent</button>
-          <button class="btn btn-secondary hidden" id="syncTorrentsBtn" type="button" title="Добавить в очередь сохранённые .torrent из папки data/torrents">📂 Из папки .torrent</button>
-          <input type="text" id="searchInput" class="search-input" placeholder="Поиск по ПУ или названию..." />
-          <button class="btn btn-secondary" id="retryFailedBtn" type="button">↻ Повторить ошибки</button>
-          <button class="btn btn-secondary" id="clearDoneBtn" type="button">Очистить готовые</button>
-          <button class="btn btn-danger" id="clearAllBtn" type="button">🗑 Очистить всё</button>
+          <button class="btn btn-secondary btn-sm" id="uploadTorrentsBtn" type="button" title="Загрузить .torrent файлы напрямую">🧲 .torrent</button>
+          <button class="btn btn-secondary btn-sm hidden" id="syncTorrentsBtn" type="button" title="Добавить сохранённые .torrent из data/torrents">📂 Из папки .torrent</button>
+          <select id="providerFilterSelect" class="select-auto" aria-label="Фильтр по площадке">
+            <option value="all">Все площадки</option>
+            <option value="kinopub">Kinopub</option>
+            <option value="rutracker">RuTracker</option>
+            <option value="kinogo">Kinogo</option>
+            <option value="generic">Generic</option>
+            <option value="local">Local</option>
+          </select>
+          <div class="search-wrap">
+            <input type="text" id="searchInput" class="search-input" placeholder="Поиск по ПУ или названию..." aria-label="Поиск по очереди" />
+            <button type="button" class="search-clear hidden" id="clearSearchBtn" aria-label="Очистить поиск">✕</button>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="retryFailedBtn" type="button">↻ Повторить ошибки</button>
+          <button class="btn btn-secondary btn-sm" id="clearDoneBtn" type="button">Очистить готовые</button>
+          <button class="btn btn-danger btn-sm" id="clearAllBtn" type="button">🗑 Очистить всё</button>
         </div>
       </div>
 
-      <div class="tabs" id="stageTabs">
-        <button class="tab active" data-stage="all">Все</button>
-        <button class="tab" data-stage="queued">В очереди</button>
-        <button class="tab" data-stage="downloading">Скачивание</button>
-        <button class="tab" data-stage="downloaded,transcoding">Сжатие</button>
-        <button class="tab" data-stage="transcoded,extracting,cleaning">Стиллы</button>
-        <button class="tab" data-stage="completed">Готово</button>
-        <button class="tab" data-stage="skipped">Пропущено</button>
-        <button class="tab" data-stage="failed">Ошибки</button>
+      <div class="tabs" id="stageTabs" role="tablist">
+        <button class="tab active" data-stage="all" type="button">Все <span class="tab-count">0</span></button>
+        <button class="tab" data-stage="queued" type="button">В очереди <span class="tab-count">0</span></button>
+        <button class="tab" data-stage="downloading" type="button">Скачивание <span class="tab-count">0</span></button>
+        <button class="tab" data-stage="downloaded,transcoding" type="button">Сжатие <span class="tab-count">0</span></button>
+        <button class="tab" data-stage="transcoded,extracting,cleaning" type="button">Стиллы <span class="tab-count">0</span></button>
+        <button class="tab" data-stage="completed" type="button">Готово <span class="tab-count">0</span></button>
+        <button class="tab" data-stage="skipped" type="button">Пропущено <span class="tab-count">0</span></button>
+        <button class="tab" data-stage="failed" type="button">Ошибки <span class="tab-count">0</span></button>
+      </div>
+
+      <div class="bulk-bar hidden" id="bulkBar">
+        <span>Выбрано задач: <strong id="bulkSelectedCount">0</strong></span>
+        <div class="btn-row">
+          <button class="btn btn-secondary btn-sm" id="bulkRetryBtn" type="button">↻ Повторить</button>
+          <button class="btn btn-secondary btn-sm" id="bulkSkipBtn" type="button">⏭ Пропустить</button>
+          <button class="btn btn-danger btn-sm" id="bulkDeleteBtn" type="button">🗑 Удалить</button>
+          <button class="btn-mini" id="bulkClearSelectionBtn" type="button">Снять выбор</button>
+        </div>
       </div>
 
       <div class="table-wrap">
         <table class="queue-table">
           <thead>
             <tr>
-              <th style="width:140px;">ПУ / Серия</th>
+              <th class="col-check"><input type="checkbox" id="selectAllTasks" aria-label="Выбрать все видимые задачи" /></th>
+              <th class="col-pu">ПУ / Серия</th>
               <th>Фильм / Источник</th>
-              <th style="width:130px;">Диск 1 (Загрузка)</th>
-              <th style="width:130px;">Диск 2 (480p 8fps)</th>
-              <th style="width:130px;">Диск 3 (Стиллы)</th>
-              <th style="width:150px;">Статус</th>
-              <th style="width:130px;">Действия</th>
+              <th class="col-prog">Диск 1 (Загрузка)</th>
+              <th class="col-prog">Диск 2 (480p 8fps)</th>
+              <th class="col-prog">Диск 3 (Стиллы)</th>
+              <th class="col-status">Статус</th>
+              <th class="col-actions">Действия</th>
             </tr>
           </thead>
           <tbody id="tasksBody"></tbody>
         </table>
         <div class="empty-state hidden" id="emptyQueueState">
-          Очередь пуста. Загрузите CSV-файл выше, чтобы начать работу.
+          Очередь пуста или ничего не найдено по текущим фильтрам.
         </div>
       </div>
     </section>
   </main>
 
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+
   <!-- Folder Browser Modal -->
-  <div class="modal-backdrop hidden" id="folderModal">
+  <div class="modal-backdrop hidden" id="folderModal" role="dialog" aria-modal="true" aria-labelledby="folderModalTitle">
     <div class="modal">
       <div class="modal-head">
         <h3 id="folderModalTitle">Выбор папки</h3>
-        <button class="btn-mini" id="closeFolderModal" type="button">✕</button>
+        <button class="btn-mini" id="closeFolderModal" type="button" aria-label="Закрыть">✕</button>
       </div>
       <div class="roots-bar" id="rootsBar"></div>
-      <div class="input-group" style="margin: 10px 0;">
+      <div class="input-group spaced-v">
         <button class="btn btn-secondary" id="folderUpBtn" type="button">↑ Вверх</button>
         <input type="text" id="folderCurrentPath" readonly />
       </div>
       <div class="folder-list" id="folderList"></div>
-      <div class="input-group" style="margin-top: 10px;">
+      <div class="input-group spaced-top">
         <input type="text" id="newFolderName" placeholder="Новая подпапка..." />
         <button class="btn btn-secondary" id="createFolderBtn" type="button">+ Создать</button>
       </div>
@@ -251,27 +379,47 @@
   </div>
 
   <!-- Auth / Cookies Modal -->
-  <div class="modal-backdrop hidden" id="authModal">
+  <div class="modal-backdrop hidden" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
     <div class="modal">
       <div class="modal-head">
         <h3 id="authModalTitle">Вход на площадку</h3>
-        <button class="btn-mini" id="closeAuthModal" type="button">✕</button>
+        <button class="btn-mini" id="closeAuthModal" type="button" aria-label="Закрыть">✕</button>
       </div>
       <div class="auth-body" id="authModalBody"></div>
     </div>
   </div>
 
   <!-- Logs Modal -->
-  <div class="modal-backdrop hidden" id="logsModal">
+  <div class="modal-backdrop hidden" id="logsModal" role="dialog" aria-modal="true" aria-labelledby="logsModalTitle">
     <div class="modal modal-wide">
       <div class="modal-head">
         <h3 id="logsModalTitle">Журнал задачи</h3>
-        <button class="btn-mini" id="closeLogsModal" type="button">✕</button>
+        <div class="btn-row">
+          <label class="toggle toggle-compact"><input type="checkbox" id="chkLogsAutoRefresh" /> Авто (2с)</label>
+          <button class="btn-mini" id="refreshLogsBtn" type="button">↻ Обновить</button>
+          <button class="btn-mini" id="copyLogsBtn" type="button">📋 Копировать</button>
+          <button class="btn-mini" id="closeLogsModal" type="button" aria-label="Закрыть">✕</button>
+        </div>
       </div>
-      <pre class="logs-box" id="logsContent"></pre>
+      <div class="logs-box" id="logsContent"></div>
     </div>
   </div>
 
-  <script src="/static/app.js?v=3.0.0"></script>
+  <!-- Custom Confirm Modal -->
+  <div class="modal-backdrop hidden" id="confirmModal" role="alertdialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3 id="confirmModalTitle">Подтверждение</h3>
+        <button class="btn-mini" id="closeConfirmModal" type="button" aria-label="Закрыть">✕</button>
+      </div>
+      <p class="confirm-msg" id="confirmModalMessage"></p>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="confirmCancelBtn" type="button">Отмена</button>
+        <button class="btn btn-primary" id="confirmOkBtn" type="button">Подтвердить</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js?v=3.1.0"></script>
 </body>
 </html>

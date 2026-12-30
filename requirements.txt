@@ -10,5 +10,4 @@ cryptography>=42.0
 keyring>=25.0
 yt-dlp>=2025.1.1
 websockets>=12.0
-static-ffmpeg>=2.7
 pytest>=8.0

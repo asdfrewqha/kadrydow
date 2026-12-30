@@ -120,6 +120,14 @@ def get_disk_usage(path_str: str) -> dict[str, Any]:
 def list_system_roots() -> list[dict[str, Any]]:
     """List mounted drives / volume roots cleanly across Windows, macOS, Linux, and Docker."""
     roots: list[tuple[str, Path]] = []
+    in_docker = os.environ.get("KADRO_DOCKER") == "1"
+
+    def _is_root_symlink(path: Path) -> bool:
+        try:
+            return path.is_symlink() and str(path.resolve()) == "/"
+        except OSError:
+            return False
+
     host_drives = Path("/host_drives")
     if not is_windows() and host_drives.is_dir():
         try:
@@ -131,16 +139,47 @@ def list_system_roots() -> list[dict[str, Any]]:
                         roots.append((child.name, child))
         except OSError:
             pass
+
     if is_windows():
         for letter in string.ascii_uppercase:
             drive = Path(f"{letter}:\\")
             if drive.exists():
                 roots.append((f"Диск {letter}:", drive))
+    elif in_docker:
+        # macOS Docker Desktop / OrbStack user homes (/Users/<name>)
+        users_dir = Path("/Users")
+        if users_dir.is_dir():
+            try:
+                for child in sorted(users_dir.iterdir()):
+                    if child.is_dir() and not child.name.startswith(".") and child.name != "Shared":
+                        roots.append((f"Mac: {child.name}", child))
+            except OSError:
+                pass
+        # macOS external volumes (/Volumes/*), filtering out Macintosh HD -> / symlink
+        volumes = Path("/Volumes")
+        if volumes.is_dir():
+            try:
+                for item in sorted(volumes.iterdir()):
+                    if item.is_dir() and not _is_root_symlink(item):
+                        roots.append((item.name, item))
+            except OSError:
+                pass
+        # Linux host mounts (/mnt, /media, /run/media)
+        for base in (Path("/mnt"), Path("/media"), Path("/run/media")):
+            if base.is_dir():
+                try:
+                    for child in sorted(base.iterdir()):
+                        if child.is_dir():
+                            roots.append((child.name, child))
+                except OSError:
+                    pass
+        # Always expose project's bind-mounted ./data directory
+        roots.append(("Папка проекта (data)", DATA_DIR))
     elif is_macos():
         volumes = Path("/Volumes")
         if volumes.is_dir():
             for item in sorted(volumes.iterdir()):
-                if item.is_dir():
+                if item.is_dir() and not _is_root_symlink(item):
                     roots.append((item.name, item))
         home = Path.home()
         roots.append((home.name or str(home), home))
@@ -150,7 +189,7 @@ def list_system_roots() -> list[dict[str, Any]]:
         if volumes.is_dir():
             try:
                 for item in sorted(volumes.iterdir()):
-                    if item.is_dir():
+                    if item.is_dir() and not _is_root_symlink(item):
                         roots.append((item.name, item))
             except OSError:
                 pass

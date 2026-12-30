@@ -6,16 +6,18 @@ import os
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from app.config import default_disk_paths, get_db_path, normalize_runtime_path
 from app.models import AppSettings, ParsedCsvRow, TaskRecord
 
+_ACTIVE_STAGES = ("downloading", "transcoding", "extracting", "cleaning")
+
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 class PipelineDB:
@@ -23,6 +25,7 @@ class PipelineDB:
         self.db_path = Path(db_path) if db_path else get_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._last_ts: str = ""
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -40,6 +43,16 @@ class PipelineDB:
             self._init_schema()
             if recover_on_init:
                 self._recover_interrupted_tasks()
+
+    def _now(self) -> str:
+        """Generate strictly monotonic UTC ISO-8601 timestamps (microsecond precision)."""
+        with self._lock:
+            ts = _utc_now()
+            if self._last_ts and ts <= self._last_ts:
+                prev = datetime.fromisoformat(self._last_ts)
+                ts = (prev + timedelta(microseconds=1)).isoformat(timespec="microseconds")
+            self._last_ts = ts
+            return ts
 
     def close(self) -> None:
         with self._lock:
@@ -99,6 +112,8 @@ class PipelineDB:
 
             CREATE INDEX IF NOT EXISTS idx_tasks_stage ON tasks(stage);
             CREATE INDEX IF NOT EXISTS idx_tasks_cert ON tasks(certificate_number);
+            CREATE INDEX IF NOT EXISTS idx_tasks_updated_at ON tasks(updated_at);
+            CREATE INDEX IF NOT EXISTS idx_tasks_provider ON tasks(provider);
 
             CREATE TABLE IF NOT EXISTS task_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,7 +133,7 @@ class PipelineDB:
         self._conn.commit()
 
     def _recover_interrupted_tasks(self) -> None:
-        now = _utc_now()
+        now = self._now()
         self._conn.execute(
             """
             UPDATE tasks
@@ -165,14 +180,22 @@ class PipelineDB:
             except Exception:
                 d1, d2, d3 = default_disk_paths()
                 settings = AppSettings(disk1_path=d1, disk2_path=d2, disk3_path=d3)
-            # Normalize saved disk paths across native Windows and Docker Desktop (/host_drives/<letter>)
+            # Normalize saved disk paths across Windows Docker (/host_drives/<letter>) and macOS/Linux Docker
+            import re as _re
+            from app.config import is_windows as _is_windows
+
             defaults = default_disk_paths()
+            has_host_drives = Path("/host_drives").is_dir()
             for idx, field_name in enumerate(("disk1_path", "disk2_path", "disk3_path")):
                 cur = (getattr(settings, field_name) or "").strip()
                 if cur in ("/disks/disk1", "/disks/disk2", "/disks/disk3") and not Path(cur).is_dir():
                     setattr(settings, field_name, defaults[idx])
                 elif cur:
-                    setattr(settings, field_name, normalize_runtime_path(cur))
+                    norm = normalize_runtime_path(cur)
+                    if not _is_windows() and not has_host_drives:
+                        if norm.startswith("/host_drives/") or _re.match(r"^[a-zA-Z]:[\\/]", norm):
+                            norm = defaults[idx]
+                    setattr(settings, field_name, norm)
             return settings
 
     def save_settings(self, settings: AppSettings) -> AppSettings:
@@ -191,9 +214,10 @@ class PipelineDB:
     # Batches
     def create_batch(self, filename: str, schema_name: str, total_rows: int, imported_rows: int) -> int:
         with self._lock:
+            now = self._now()
             cur = self._conn.execute(
                 "INSERT INTO batches(filename, schema_name, total_rows, imported_rows, created_at) VALUES (?, ?, ?, ?, ?)",
-                (filename, schema_name, total_rows, imported_rows, _utc_now()),
+                (filename, schema_name, total_rows, imported_rows, now),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -246,10 +270,10 @@ class PipelineDB:
         skip_already_completed: bool = True,
     ) -> tuple[int, int]:
         """Insert parsed rows into queue; returns (added_count, skipped_dup_count)."""
-        now = _utc_now()
         added = 0
         skipped = 0
         with self._lock:
+            now = self._now()
             for r in rows:
                 stage = "skipped" if (skip_already_completed and r.already_completed) else "queued"
                 msg = "Уже готово на Дисках 2 и 3" if stage == "skipped" else "В очереди"
@@ -306,8 +330,8 @@ class PipelineDB:
         episode: int,
         episode_meta: dict[str, Any],
     ) -> Optional[TaskRecord]:
-        now = _utc_now()
         with self._lock:
+            now = self._now()
             existing = self._conn.execute("SELECT * FROM tasks WHERE item_id = ?", (item_id,)).fetchone()
             if existing:
                 return self._row_to_task(existing)
@@ -354,13 +378,12 @@ class PipelineDB:
             row = self._conn.execute("SELECT * FROM tasks WHERE item_id = ?", (item_id,)).fetchone()
             return self._row_to_task(row) if row else None
 
-    def list_tasks(
+    def _build_task_filter(
         self,
         stage: str = "",
         search: str = "",
-        limit: int = 500,
-        offset: int = 0,
-    ) -> list[TaskRecord]:
+        provider: str = "",
+    ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if stage and stage != "all":
@@ -372,11 +395,31 @@ class PipelineDB:
                 ph = ",".join("?" for _ in parts)
                 clauses.append(f"stage IN ({ph})")
                 params.extend(parts)
+        if provider and provider != "all":
+            clauses.append("provider = ?")
+            params.append(provider.strip().lower())
         if search.strip():
             like = f"%{search.strip()}%"
             clauses.append("(item_id LIKE ? OR certificate_number LIKE ? OR title LIKE ? OR original_title LIKE ?)")
             params.extend([like, like, like, like])
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        return where, params
+
+    def count_tasks(self, stage: str = "", search: str = "", provider: str = "") -> int:
+        where, params = self._build_task_filter(stage=stage, search=search, provider=provider)
+        with self._lock:
+            row = self._conn.execute(f"SELECT COUNT(*) AS cnt FROM tasks {where}", params).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def list_tasks(
+        self,
+        stage: str = "",
+        search: str = "",
+        limit: int = 500,
+        offset: int = 0,
+        provider: str = "",
+    ) -> list[TaskRecord]:
+        where, params = self._build_task_filter(stage=stage, search=search, provider=provider)
         sql = f"""
             SELECT * FROM tasks {where}
             ORDER BY
@@ -482,20 +525,34 @@ class PipelineDB:
         for bool_col in ("source_deleted", "was_hdr", "has_audio"):
             if bool_col in updates:
                 updates[bool_col] = 1 if updates[bool_col] else 0
-        updates["updated_at"] = _utc_now()
-        set_sql = ", ".join(f"{k} = ?" for k in updates.keys())
-        vals = list(updates.values()) + [task_id]
         with self._lock:
+            updates["updated_at"] = self._now()
+            set_sql = ", ".join(f"{k} = ?" for k in updates.keys())
+            vals = list(updates.values()) + [task_id]
             self._conn.execute(f"UPDATE tasks SET {set_sql} WHERE id = ?", vals)
             self._conn.commit()
             return self.get_task(task_id)
 
     def add_log(self, task_id: int, message: str, level: str = "INFO") -> None:
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 "INSERT INTO task_logs(task_id, level, message, created_at) VALUES (?, ?, ?, ?)",
-                (task_id, level, message[:2000], _utc_now()),
+                (task_id, level, message[:2000], self._now()),
             )
+            if cur.lastrowid and int(cur.lastrowid) % 50 == 0:
+                self._conn.execute(
+                    """
+                    DELETE FROM task_logs
+                    WHERE task_id = ?
+                      AND id NOT IN (
+                        SELECT id FROM task_logs
+                        WHERE task_id = ?
+                        ORDER BY id DESC
+                        LIMIT 500
+                      )
+                    """,
+                    (task_id, task_id),
+                )
             self._conn.commit()
 
     def get_logs(self, task_id: int, limit: int = 200) -> list[dict[str, Any]]:
@@ -523,10 +580,50 @@ class PipelineDB:
                 SET stage = 'queued', error = '', retries = 0, message = 'Повтор в очереди', updated_at = ?
                 WHERE stage IN ('failed', 'paused')
                 """,
-                (_utc_now(),),
+                (self._now(),),
             )
             self._conn.commit()
             return cur.rowcount
+
+    def bulk_update_tasks(self, task_ids: list[int], action: str) -> int:
+        """Apply retry/skip/delete to selected non-active tasks in one transaction."""
+        ids = list(dict.fromkeys(int(tid) for tid in task_ids if int(tid) > 0))
+        if not ids:
+            return 0
+        ph_ids = ",".join("?" for _ in ids)
+        ph_active = ",".join("?" for _ in _ACTIVE_STAGES)
+        with self._lock:
+            if action == "retry":
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE tasks
+                    SET stage = 'queued', error = '', retries = 0,
+                        message = 'Повтор в очереди', updated_at = ?
+                    WHERE id IN ({ph_ids}) AND stage NOT IN ({ph_active})
+                    """,
+                    [self._now(), *ids, *_ACTIVE_STAGES],
+                )
+            elif action == "skip":
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE tasks
+                    SET stage = 'skipped', message = 'Пропущено вручную', updated_at = ?
+                    WHERE id IN ({ph_ids}) AND stage NOT IN ({ph_active})
+                    """,
+                    [self._now(), *ids, *_ACTIVE_STAGES],
+                )
+            elif action == "delete":
+                cur = self._conn.execute(
+                    f"""
+                    DELETE FROM tasks
+                    WHERE id IN ({ph_ids}) AND stage NOT IN ({ph_active})
+                    """,
+                    [*ids, *_ACTIVE_STAGES],
+                )
+            else:
+                raise ValueError(f"Unsupported bulk action: {action}")
+            self._conn.commit()
+            return int(cur.rowcount)
 
     def clear_completed(self) -> int:
         with self._lock:
@@ -547,8 +644,8 @@ class PipelineDB:
         active_message: str = "",
     ) -> Optional[TaskRecord]:
         """Atomically claim the oldest task in `from_stage` and move it to `to_stage` across processes."""
-        now = _utc_now()
         with self._lock:
+            now = self._now()
             self._conn.commit()
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
@@ -640,13 +737,21 @@ class PipelineDB:
             ).fetchone()
             return row is not None
 
+    def latest_task_timestamp(self) -> str:
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(updated_at) AS ts FROM tasks").fetchone()
+            ts = str(row["ts"] or "") if row else ""
+            if ts and ts > self._last_ts:
+                self._last_ts = ts
+            return ts or self._now()
+
     def tasks_updated_since(self, last_updated_at: str) -> list[TaskRecord]:
         with self._lock:
             if not last_updated_at:
                 rows = self._conn.execute("SELECT * FROM tasks ORDER BY updated_at DESC LIMIT 50").fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT * FROM tasks WHERE updated_at >= ? ORDER BY updated_at ASC LIMIT 200",
+                    "SELECT * FROM tasks WHERE updated_at > ? ORDER BY updated_at ASC LIMIT 200",
                     (last_updated_at,),
                 ).fetchall()
             return [self._row_to_task(r) for r in rows]

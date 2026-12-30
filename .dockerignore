@@ -1,5 +1,7 @@
 .git
+.github
 .venv
+venv
 __pycache__
 *.pyc
 .pytest_cache
@@ -9,3 +11,10 @@ logs
 tmp
 .env
 *.log
+tests
+scripts
+*.md
+*.bat
+*.sh
+*.command
+docker-compose*.yml

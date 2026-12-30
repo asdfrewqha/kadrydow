@@ -1,15 +1,31 @@
+x-kadro-logging: &kadro_logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   bittorrent:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        GIT_BRANCH: ${KADRO_GIT_BRANCH:-docker}
+        GIT_COMMIT: ${KADRO_GIT_COMMIT:-local}
+        GIT_TAG: ${KADRO_GIT_TAG:-v3.1.0}
     image: kadro-pipeline:local
     container_name: kadro-bittorrent
+    init: true
+    stop_grace_period: 10s
+    logging: *kadro_logging
     restart: unless-stopped
     environment:
       - KADRO_DOCKER=1
       - TZ=${TZ:-UTC}
       - ARIA2_RPC_SECRET=${ARIA2_RPC_SECRET:-kadro_local_rpc}
+      - KADRO_GIT_BRANCH=${KADRO_GIT_BRANCH:-docker}
+      - KADRO_GIT_COMMIT=${KADRO_GIT_COMMIT:-local}
+      - KADRO_GIT_TAG=${KADRO_GIT_TAG:-v3.1.0}
     command:
       - aria2c
       - --enable-rpc=true
@@ -43,7 +59,11 @@ services:
 
   web:
     image: kadro-pipeline:local
+    pull_policy: never
     container_name: kadro-web
+    init: true
+    stop_grace_period: 10s
+    logging: *kadro_logging
     restart: unless-stopped
     depends_on:
       bittorrent:
@@ -56,6 +76,9 @@ services:
       - ARIA2_RPC_URL=http://bittorrent:6800/jsonrpc
       - ARIA2_RPC_SECRET=${ARIA2_RPC_SECRET:-kadro_local_rpc}
       - TZ=${TZ:-UTC}
+      - KADRO_GIT_BRANCH=${KADRO_GIT_BRANCH:-docker}
+      - KADRO_GIT_COMMIT=${KADRO_GIT_COMMIT:-local}
+      - KADRO_GIT_TAG=${KADRO_GIT_TAG:-v3.1.0}
     volumes:
       - ./data:/app/data
     healthcheck:
@@ -67,7 +90,11 @@ services:
 
   transcoder:
     image: kadro-pipeline:local
+    pull_policy: never
     container_name: kadro-transcoder
+    init: true
+    stop_grace_period: 10s
+    logging: *kadro_logging
     restart: unless-stopped
     depends_on:
       web:
@@ -76,6 +103,9 @@ services:
       - KADRO_DOCKER=1
       - KADRO_ROLE=transcoder
       - TZ=${TZ:-UTC}
+      - KADRO_GIT_BRANCH=${KADRO_GIT_BRANCH:-docker}
+      - KADRO_GIT_COMMIT=${KADRO_GIT_COMMIT:-local}
+      - KADRO_GIT_TAG=${KADRO_GIT_TAG:-v3.1.0}
     command: ["python", "-m", "app.service_runner", "--role", "transcoder"]
     volumes:
       - ./data:/app/data
@@ -84,7 +114,7 @@ services:
         - CMD
         - python
         - -c
-        - "import sqlite3,time; c=sqlite3.connect('/app/data/pipeline.db',timeout=5); r=c.execute(\"SELECT updated_at FROM worker_heartbeats WHERE role='transcoder'\").fetchone(); assert r and (time.time()-float(r[0]))<25"
+        - "import sqlite3,time; c=sqlite3.connect('file:/app/data/pipeline.db?mode=ro',uri=True,timeout=5); r=c.execute(\"SELECT updated_at FROM worker_heartbeats WHERE role='transcoder'\").fetchone(); assert r and (time.time()-float(r[0]))<25"
       interval: 15s
       timeout: 5s
       start_period: 10s
@@ -92,7 +122,11 @@ services:
 
   stills:
     image: kadro-pipeline:local
+    pull_policy: never
     container_name: kadro-stills
+    init: true
+    stop_grace_period: 10s
+    logging: *kadro_logging
     restart: unless-stopped
     depends_on:
       web:
@@ -101,6 +135,9 @@ services:
       - KADRO_DOCKER=1
       - KADRO_ROLE=stills
       - TZ=${TZ:-UTC}
+      - KADRO_GIT_BRANCH=${KADRO_GIT_BRANCH:-docker}
+      - KADRO_GIT_COMMIT=${KADRO_GIT_COMMIT:-local}
+      - KADRO_GIT_TAG=${KADRO_GIT_TAG:-v3.1.0}
     command: ["python", "-m", "app.service_runner", "--role", "stills"]
     volumes:
       - ./data:/app/data
@@ -109,7 +146,7 @@ services:
         - CMD
         - python
         - -c
-        - "import sqlite3,time; c=sqlite3.connect('/app/data/pipeline.db',timeout=5); r=c.execute(\"SELECT updated_at FROM worker_heartbeats WHERE role='stills'\").fetchone(); assert r and (time.time()-float(r[0]))<25"
+        - "import sqlite3,time; c=sqlite3.connect('file:/app/data/pipeline.db?mode=ro',uri=True,timeout=5); r=c.execute(\"SELECT updated_at FROM worker_heartbeats WHERE role='stills'\").fetchone(); assert r and (time.time()-float(r[0]))<25"
       interval: 15s
       timeout: 5s
       start_period: 10s

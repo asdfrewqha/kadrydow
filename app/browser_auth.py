@@ -271,10 +271,9 @@ class BrowserLoginManager:
         if not browser:
             if os.environ.get("KADRO_DOCKER") == "1":
                 raise RuntimeError(
-                    "Сервер запущен внутри Docker-контейнера (без графического браузера). "
-                    "Загрузите файл cookies.txt / .torrent прямо в этом окне, либо один раз запустите "
-                    "Start_Windows.bat для входа через окно Chrome — сохранённые cookies автоматически "
-                    "подхватятся и в Docker!"
+                    "Приложение работает в Docker-контейнере (без графического браузера). "
+                    "Войдите по логину и паролю, привяжите Kinopub по OAuth-коду устройства "
+                    "или загрузите файл cookies.txt / JSON (а для RuTracker можно перетащить .torrent напрямую)."
                 )
             raise RuntimeError(
                 "Не найден браузер Chrome, Edge, Brave или Chromium. "
