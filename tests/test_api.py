@@ -250,22 +250,29 @@ def test_git_deploy_status_command():
 
 
 def test_windows_batch_scripts_execute_cleanly():
+    for removed in (
+        "Install_Windows.bat",
+        "Start_Windows.bat",
+        "Install_Mac.command",
+        "install_linux.sh",
+        "start_linux.sh",
+    ):
+        assert not (PIPELINE_ROOT / removed).exists(), f"Obsolete native script should be removed: {removed}"
     if sys.platform != "win32":
         return
-    for script_name in ("Install_Windows.bat", "Start_Windows.bat"):
-        proc = subprocess.run(
-            ["cmd.exe", "/c", script_name, "--check"],
-            cwd=str(PIPELINE_ROOT),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-        )
-        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        assert proc.returncode == 0, f"{script_name} failed:\n{combined}"
-        assert "was unexpected" not in combined.lower(), f"Batch syntax error in {script_name}:\n{combined}"
-        assert "CHECK_OK:" in combined
+    proc = subprocess.run(
+        ["cmd.exe", "/c", "Start_Docker_Windows.bat", "--check"],
+        cwd=str(PIPELINE_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+    )
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    assert proc.returncode == 0, f"Start_Docker_Windows.bat failed:\n{combined}"
+    assert "was unexpected" not in combined.lower(), f"Batch syntax error:\n{combined}"
+    assert "CHECK_OK:" in combined
 
 
 def test_import_all_presets_skips_test_dataset_and_local_generator_endpoint(tmp_path: Path):

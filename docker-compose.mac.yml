@@ -2,12 +2,16 @@ services:
   bittorrent:
     volumes:
       - /Volumes:/Volumes
+      - /Users:/Users
   web:
     volumes:
       - /Volumes:/Volumes
+      - /Users:/Users
   transcoder:
     volumes:
       - /Volumes:/Volumes
+      - /Users:/Users
   stills:
     volumes:
       - /Volumes:/Volumes
+      - /Users:/Users

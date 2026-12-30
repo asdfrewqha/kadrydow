@@ -138,6 +138,8 @@ class PipelineWorker:
             "current_task_id": self.current_task_id,
             "active_task_ids": self._active_task_ids(),
             "active_downloads": len(self._active_downloads),
+            "active_transcode_id": self._active_transcode_id,
+            "active_stills_id": self._active_stills_id,
             "counts": self.db.task_counts(),
             "vpn_alert": self._last_vpn_reason,
             "queue_alert": self._last_queue_alert,
@@ -214,12 +216,12 @@ class PipelineWorker:
             try:
                 self.db.touch_heartbeat(self.role, self.heartbeat_payload())
                 if self._broadcast_cb and self.role in ("downloader", "all"):
-                    updated = self.db.tasks_updated_since(self._last_sync_ts)
-                    if updated:
-                        max_ts = max(t.updated_at for t in updated if t.updated_at)
-                        prev_ts = self._last_sync_ts
-                        self._last_sync_ts = max_ts
-                        if prev_ts:
+                    if not self._last_sync_ts:
+                        self._last_sync_ts = self.db.latest_task_timestamp()
+                    else:
+                        updated = self.db.tasks_updated_since(self._last_sync_ts)
+                        if updated:
+                            self._last_sync_ts = max(t.updated_at for t in updated if t.updated_at)
                             for t in updated:
                                 await self._emit({"type": "task_updated", "task": t.model_dump()})
                             await self._emit({"type": "queue_state", "state": self.state_dict()})
@@ -958,13 +960,20 @@ class PipelineWorker:
         if task.retries < cfg.max_retries:
             nxt = task.retries + 1
             self.db.add_log(task.id, f"Попытка {nxt}/{cfg.max_retries} после ошибки: {error_msg}", level="WARN")
+            delay = min(10.0, 2.0 * nxt)
             self.db.update_task(
                 task.id,
                 retries=nxt,
                 error=error_msg,
-                message=f"Повтор {nxt}/{cfg.max_retries} через {min(10, 2 * nxt)} с...",
+                message=f"Повтор {nxt}/{cfg.max_retries} через {int(delay)} с...",
             )
-            await asyncio.sleep(min(10.0, 2.0 * nxt))
+            elapsed = 0.0
+            while elapsed < delay:
+                if self._cancel_event.is_set() or not self._running:
+                    raise InterruptedError("Пауза во время ожидания повтора")
+                step = min(0.2, delay - elapsed)
+                await asyncio.sleep(step)
+                elapsed += step
             updated = self.db.update_task(
                 task.id,
                 stage="queued",

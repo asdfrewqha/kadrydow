@@ -162,8 +162,11 @@ def cmd_pull(args: argparse.Namespace) -> None:
     run(["git", "merge", "--ff-only", f"origin/{target}"])
     new_req = (ROOT / "requirements.txt").read_text(encoding="utf-8", errors="replace")
     if old_req.strip() != new_req.strip():
-        print("Обнаружены изменения в requirements.txt — обновляю зависимости...")
-        run([sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")])
+        if sys.prefix != sys.base_prefix:
+            print("Обнаружены изменения в requirements.txt — обновляю зависимости в venv...")
+            run([sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")])
+        else:
+            print("Обнаружены изменения в requirements.txt — перезапустите Docker Compose (./Start_Mac.command или Start_Docker_Windows.bat) для пересборки образа.")
     print(f"Обновление завершено. Текущая версия: {git_out('rev-parse', '--short', 'HEAD')}")
 
 

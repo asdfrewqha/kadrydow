@@ -206,3 +206,19 @@ class BrowserCookieImportRequest(BaseModel):
 class MkdirRequest(BaseModel):
     path: str
     name: str
+
+
+class DirectLoginBody(BaseModel):
+    username: str = ""
+    password: str = ""
+    login_url: str = ""
+
+
+class BrowserLoginBody(BaseModel):
+    login_url: str = ""
+    custom_domain: str = ""
+
+
+class BulkTaskActionRequest(BaseModel):
+    task_ids: list[int] = Field(default_factory=list, min_length=1, max_length=2000)
+    action: Literal["retry", "skip", "delete"]
