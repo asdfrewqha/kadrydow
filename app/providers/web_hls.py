@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
@@ -228,9 +229,10 @@ def download_direct_http(
     cookies: Optional[dict[str, str]] = None,
     progress_cb: ProgressCb = None,
     cancel_event: Optional[threading.Event] = None,
-    timeout_seconds: int = 3600,
+    timeout_seconds: int = 1800,
+    stall_timeout_seconds: int = 180,
 ) -> Path:
-    """Download a direct HTTP video file with Range resume into .part -> atomic rename."""
+    """Download a direct HTTP video file with Range resume and strict total/stall timeouts."""
     dest_file.parent.mkdir(parents=True, exist_ok=True)
     part_file = dest_file.with_name(dest_file.name + ".part")
     req_headers = {"User-Agent": "Mozilla/5.0 KadroPipeline/1.0"}
@@ -241,7 +243,11 @@ def download_direct_http(
     if existing > 0:
         req_headers["Range"] = f"bytes={existing}-"
 
-    timeout = httpx.Timeout(30.0, read=120.0)
+    read_to = max(5.0, min(120.0, float(stall_timeout_seconds)))
+    timeout = httpx.Timeout(30.0, read=read_to)
+    start_ts = time.monotonic()
+    deadline = start_ts + max(1.0, float(timeout_seconds))
+    last_chunk_ts = start_ts
     with httpx.Client(follow_redirects=True, timeout=timeout, trust_env=True, cookies=cookies) as client:
         with client.stream("GET", url, headers=req_headers) as resp:
             if resp.status_code in (401, 403):
@@ -253,7 +259,9 @@ def download_direct_http(
                     return dest_file
                 existing = 0
                 req_headers.pop("Range", None)
-                return download_direct_http(url, dest_file, headers, cookies, progress_cb, cancel_event, timeout_seconds)
+                return download_direct_http(
+                    url, dest_file, headers, cookies, progress_cb, cancel_event, timeout_seconds, stall_timeout_seconds
+                )
             resp.raise_for_status()
 
             mode = "ab" if resp.status_code == 206 and existing > 0 else "wb"
@@ -267,6 +275,13 @@ def download_direct_http(
                 for chunk in resp.iter_bytes(chunk_size=1024 * 256):
                     if cancel_event and cancel_event.is_set():
                         raise InterruptedError("Загрузка остановлена пользователем")
+                    now = time.monotonic()
+                    if now > deadline:
+                        raise ProviderError(f"Превышен таймаут HTTP-загрузки ({timeout_seconds} с)")
+                    if chunk:
+                        last_chunk_ts = now
+                    elif (now - last_chunk_ts) > stall_timeout_seconds:
+                        raise ProviderError(f"HTTP-загрузка зависла без данных ({stall_timeout_seconds} с)")
                     handle.write(chunk)
                     downloaded += len(chunk)
                     if progress_cb:
@@ -627,6 +642,39 @@ class WebHlsProvider(DownloadProvider):
                         if len(stderr_lines) > 30:
                             stderr_lines.pop(0)
 
+        total_timeout = float(self.settings.download_timeout_seconds or 1800)
+        stall_timeout = float(self.settings.stall_timeout_seconds or 180)
+        start_ts = time.monotonic()
+        deadline = start_ts + total_timeout
+        last_progress_ts = [start_ts]
+        last_bytes = [-1]
+        abort_reason: list[Optional[str]] = [None]
+        stop_watch = threading.Event()
+
+        def _watchdog() -> None:
+            while not stop_watch.wait(0.5):
+                if proc.poll() is not None:
+                    return
+                now = time.monotonic()
+                if cancel_event and cancel_event.is_set():
+                    abort_reason[0] = "cancel"
+                elif now > deadline:
+                    abort_reason[0] = f"Превышен таймаут загрузки HLS ({int(total_timeout)} с)"
+                elif (now - last_progress_ts[0]) > stall_timeout:
+                    abort_reason[0] = f"Загрузка HLS зависла без прогресса ({int(stall_timeout)} с)"
+                if abort_reason[0]:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=4)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    return
+
+        watch_thread = threading.Thread(target=_watchdog, daemon=True)
+        watch_thread.start()
         t = threading.Thread(target=_drain, daemon=True)
         t.start()
         try:
@@ -634,13 +682,18 @@ class WebHlsProvider(DownloadProvider):
                 last_mb = 0.0
                 for raw in proc.stdout:
                     if cancel_event and cancel_event.is_set():
+                        abort_reason[0] = "cancel"
                         proc.terminate()
                         proc.wait(timeout=10)
                         part_file.unlink(missing_ok=True)
                         raise InterruptedError("Загрузка HLS остановлена пользователем")
                     if raw.startswith("total_size="):
                         try:
-                            last_mb = int(raw.split("=", 1)[1].strip()) / (1024 * 1024)
+                            cur_bytes = int(raw.split("=", 1)[1].strip())
+                            if cur_bytes > last_bytes[0]:
+                                last_bytes[0] = cur_bytes
+                                last_progress_ts[0] = time.monotonic()
+                            last_mb = cur_bytes / (1024 * 1024)
                             if progress_cb and total_duration <= 0:
                                 progress_cb(50.0, f"Скачивание HLS (FFmpeg): {last_mb:.1f} МБ")
                         except ValueError:
@@ -656,6 +709,7 @@ class WebHlsProvider(DownloadProvider):
             rc = proc.wait()
             t.join(timeout=5)
         except BaseException:
+            stop_watch.set()
             if proc.poll() is None:
                 proc.terminate()
                 try:
@@ -665,6 +719,16 @@ class WebHlsProvider(DownloadProvider):
             t.join(timeout=2)
             part_file.unlink(missing_ok=True)
             raise
+        finally:
+            stop_watch.set()
+            watch_thread.join(timeout=2)
+
+        if abort_reason[0] == "cancel":
+            part_file.unlink(missing_ok=True)
+            raise InterruptedError("Загрузка HLS остановлена пользователем")
+        if abort_reason[0]:
+            part_file.unlink(missing_ok=True)
+            raise ProviderError(abort_reason[0])
 
         if rc != 0 or not part_file.is_file() or part_file.stat().st_size <= 1024:
             part_file.unlink(missing_ok=True)
@@ -690,21 +754,38 @@ class WebHlsProvider(DownloadProvider):
         outtmpl = str(dest_file.with_suffix("")) + ".%(ext)s"
         ck_path = self.vault.export_cookies_tempfile(vkey)
 
+        total_timeout = float(self.settings.download_timeout_seconds or 1800)
+        stall_timeout = float(self.settings.stall_timeout_seconds or 180)
+        start_ts = time.monotonic()
+        deadline = start_ts + total_timeout
+        last_bytes = [-1]
+        last_progress_ts = [start_ts]
+
         def _hook(d: dict[str, Any]) -> None:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Загрузка остановлена пользователем")
-            if not progress_cb:
-                return
+            now = time.monotonic()
+            if now > deadline:
+                raise ProviderError(f"Превышен таймаут загрузки yt-dlp ({int(total_timeout)} с)")
             st = d.get("status")
             if st == "downloading":
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                dl = d.get("downloaded_bytes") or 0
+                dl = int(d.get("downloaded_bytes") or 0)
+                if dl > last_bytes[0]:
+                    last_bytes[0] = dl
+                    last_progress_ts[0] = now
+                elif (now - last_progress_ts[0]) > stall_timeout:
+                    raise ProviderError(f"Загрузка yt-dlp зависла без данных ({int(stall_timeout)} с)")
+                if not progress_cb:
+                    return
                 pct = (dl / total * 95.0) if total else 50.0
                 spd = d.get("speed")
                 spd_txt = f" · {spd / (1024**2):.1f} МБ/с" if spd else ""
                 progress_cb(min(95.0, pct), f"Скачивание (видео+звук): {pct:.0f}%{spd_txt}")
             elif st == "finished":
-                progress_cb(96.0, "Объединение видео и аудиодорожек...")
+                last_progress_ts[0] = now
+                if progress_cb:
+                    progress_cb(96.0, "Объединение видео и аудиодорожек...")
 
         # Prefer SDR video WITH audio; fall back cleanly to best available video+audio
         fmt = (
@@ -722,7 +803,7 @@ class WebHlsProvider(DownloadProvider):
             "no_warnings": True,
             "retries": 3,
             "fragment_retries": 5,
-            "socket_timeout": 30,
+            "socket_timeout": max(5, min(60, int(stall_timeout))),
             "progress_hooks": [_hook],
         }
         if self.resolver.ffmpeg:
@@ -779,7 +860,16 @@ class WebHlsProvider(DownloadProvider):
         if url.lower().split("?")[0].endswith((".mp4", ".mkv", ".mov", ".avi", ".webm")):
             creds = self.vault.get(vkey)
             cookies = cookies_netscape_to_dict(item.cookies_netscape or creds.get("cookies_netscape") or "")
-            return download_direct_http(url, dest_file, item.headers, cookies, progress_cb, cancel_event)
+            return download_direct_http(
+                url,
+                dest_file,
+                item.headers,
+                cookies,
+                progress_cb,
+                cancel_event,
+                timeout_seconds=int(self.settings.download_timeout_seconds or 1800),
+                stall_timeout_seconds=int(self.settings.stall_timeout_seconds or 180),
+            )
 
         try:
             return self.download_with_ytdlp(url, dest_file, vkey=vkey, progress_cb=progress_cb, cancel_event=cancel_event, extra_headers=item.headers)
@@ -793,5 +883,14 @@ class WebHlsProvider(DownloadProvider):
             if media_url.lower().split("?")[0].endswith(".mp4"):
                 creds = self.vault.get(vkey)
                 cookies = cookies_netscape_to_dict(creds.get("cookies_netscape") or "")
-                return download_direct_http(media_url, dest_file, hdrs, cookies, progress_cb, cancel_event)
+                return download_direct_http(
+                    media_url,
+                    dest_file,
+                    hdrs,
+                    cookies,
+                    progress_cb,
+                    cancel_event,
+                    timeout_seconds=int(self.settings.download_timeout_seconds or 1800),
+                    stall_timeout_seconds=int(self.settings.stall_timeout_seconds or 180),
+                )
             return self.download_with_ytdlp(media_url, dest_file, vkey=vkey, progress_cb=progress_cb, cancel_event=cancel_event, extra_headers=hdrs)

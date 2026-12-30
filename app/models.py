@@ -8,7 +8,9 @@ ProviderName = Literal["kinopub", "rutracker", "kinogo", "generic", "local"]
 TaskStage = Literal[
     "queued",
     "downloading",
+    "downloaded",
     "transcoding",
+    "transcoded",
     "extracting",
     "cleaning",
     "completed",
@@ -47,7 +49,10 @@ class AppSettings(BaseModel):
     video_bufsize: str = "900k"
     audio_bitrate: str = "64k"
     max_retries: int = Field(default=3, ge=0, le=10)
-    download_timeout_seconds: int = Field(default=3600, ge=60, le=28800)
+    parallel_downloads: int = Field(default=2, ge=1, le=8)
+    download_timeout_seconds: int = Field(default=1800, ge=10, le=28800)
+    stall_timeout_seconds: int = Field(default=180, ge=5, le=3600)
+    processing_timeout_seconds: int = Field(default=2700, ge=10, le=28800)
     vpn_require_active: bool = False
     vpn_home_ip: str = ""
     vpn_blocked_countries: list[str] = Field(default_factory=list)
@@ -80,7 +85,10 @@ class SettingsUpdate(BaseModel):
     video_bufsize: Optional[str] = None
     audio_bitrate: Optional[str] = None
     max_retries: Optional[int] = Field(default=None, ge=0, le=10)
-    download_timeout_seconds: Optional[int] = Field(default=None, ge=60, le=28800)
+    parallel_downloads: Optional[int] = Field(default=None, ge=1, le=8)
+    download_timeout_seconds: Optional[int] = Field(default=None, ge=10, le=28800)
+    stall_timeout_seconds: Optional[int] = Field(default=None, ge=5, le=3600)
+    processing_timeout_seconds: Optional[int] = Field(default=None, ge=10, le=28800)
     vpn_require_active: Optional[bool] = None
     vpn_home_ip: Optional[str] = None
     vpn_blocked_countries: Optional[list[str]] = None

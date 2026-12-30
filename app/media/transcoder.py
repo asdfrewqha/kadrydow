@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -158,6 +159,10 @@ def transcode_to_disk2(
     )
 
     duration = info.duration_seconds
+    proc_timeout = float(settings.processing_timeout_seconds or 2700)
+    deadline = time.monotonic() + proc_timeout
+    abort_reason: list[Optional[str]] = [None]
+    stop_watch = threading.Event()
     stderr_lines: list[str] = []
 
     def _read_stderr() -> None:
@@ -167,13 +172,35 @@ def transcode_to_disk2(
                 if len(stderr_lines) > 100:
                     stderr_lines.pop(0)
 
+    def _watchdog() -> None:
+        while not stop_watch.wait(0.5):
+            if proc.poll() is not None:
+                return
+            if cancel_event and cancel_event.is_set():
+                abort_reason[0] = "cancel"
+            elif time.monotonic() > deadline:
+                abort_reason[0] = f"Превышен таймаут перекодирования FFmpeg ({int(proc_timeout)} с)"
+            if abort_reason[0]:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=4)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return
+
     stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
     stderr_thread.start()
+    watch_thread = threading.Thread(target=_watchdog, daemon=True)
+    watch_thread.start()
 
     try:
         if proc.stdout:
             for raw in proc.stdout:
                 if cancel_event and cancel_event.is_set():
+                    abort_reason[0] = "cancel"
                     proc.terminate()
                     proc.wait(timeout=10)
                     temp_out.unlink(missing_ok=True)
@@ -193,11 +220,18 @@ def transcode_to_disk2(
 
         rc = proc.wait()
         stderr_thread.join(timeout=5)
+        if abort_reason[0] == "cancel":
+            temp_out.unlink(missing_ok=True)
+            raise InterruptedError("Перекодирование остановлено пользователем")
+        if abort_reason[0]:
+            temp_out.unlink(missing_ok=True)
+            raise TimeoutError(abort_reason[0])
         if rc != 0:
             temp_out.unlink(missing_ok=True)
             err = "\n".join(stderr_lines[-15:])
             raise RuntimeError(f"Ошибка FFmpeg (код {rc}): {err}")
     except BaseException:
+        stop_watch.set()
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -206,6 +240,9 @@ def transcode_to_disk2(
                 proc.kill()
         temp_out.unlink(missing_ok=True)
         raise
+    finally:
+        stop_watch.set()
+        watch_thread.join(timeout=2)
 
     if not temp_out.is_file() or temp_out.stat().st_size < 1024:
         temp_out.unlink(missing_ok=True)

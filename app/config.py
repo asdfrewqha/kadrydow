@@ -27,6 +27,12 @@ USER_CSV_DIR = DATA_DIR / "csv_library"
 TORRENTS_DIR = DATA_DIR / "torrents"
 DB_PATH = DATA_DIR / "pipeline.db"
 
+
+def get_db_path() -> Path:
+    """Return active SQLite DB path, honoring KADRO_DB_PATH override (e.g. pytest isolation)."""
+    override = (os.environ.get("KADRO_DB_PATH") or "").strip()
+    return Path(override) if override else DB_PATH
+
 for _d in (DATA_DIR, BIN_DIR, LOGS_DIR, TMP_DIR, USER_CSV_DIR, TORRENTS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 

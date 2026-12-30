@@ -1,4 +1,13 @@
 services:
-  kadro:
+  bittorrent:
+    volumes:
+      - /Volumes:/Volumes
+  web:
+    volumes:
+      - /Volumes:/Volumes
+  transcoder:
+    volumes:
+      - /Volumes:/Volumes
+  stills:
     volumes:
       - /Volumes:/Volumes

@@ -53,18 +53,25 @@ jobs:
       - name: Validate docker-compose config
         run: docker compose config --quiet
 
-      - name: Build and smoke-test container
+      - name: Build and smoke-test 4-container stack
         run: |
           docker compose up -d --build
-          for i in $(seq 1 20); do
+          for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8780/api/system/status >/tmp/status.json; then
-              cat /tmp/status.json
-              python3 -c "import json; d=json.load(open('/tmp/status.json')); assert d['binaries']['all_ready'] is True, d['binaries']"
-              docker compose down
-              exit 0
+              RUNNING="$(docker compose ps --services --status running | wc -l | tr -d ' ')"
+              if [ "$RUNNING" -eq 4 ]; then
+                if python3 -c "import json; d=json.load(open('/tmp/status.json')); s=d.get('services',{}); assert d['binaries']['all_ready'] is True and s.get('bittorrent_rpc') is True and s.get('transcoder_online') is True and s.get('stills_online') is True"; then
+                  cat /tmp/status.json
+                  docker compose ps
+                  docker compose down
+                  exit 0
+                fi
+              fi
             fi
             sleep 2
           done
+          cat /tmp/status.json || true
+          docker compose ps
           docker compose logs
           docker compose down
           exit 1

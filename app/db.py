@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from app.config import DB_PATH, default_disk_paths, normalize_runtime_path
+from app.config import default_disk_paths, get_db_path, normalize_runtime_path
 from app.models import AppSettings, ParsedCsvRow, TaskRecord
 
 
@@ -17,17 +19,27 @@ def _utc_now() -> str:
 
 
 class PipelineDB:
-    def __init__(self, db_path: Optional[Path] = None):
-        self.db_path = Path(db_path) if db_path else DB_PATH
+    def __init__(self, db_path: Optional[Path] = None, recover_on_init: bool = True):
+        self.db_path = Path(db_path) if db_path else get_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA busy_timeout=30000;")
+            if os.environ.get("KADRO_DOCKER") == "1":
+                try:
+                    self._conn.execute("PRAGMA journal_mode=TRUNCATE;")
+                except sqlite3.OperationalError:
+                    self._conn.execute("PRAGMA journal_mode=DELETE;")
+                self._conn.execute("PRAGMA synchronous=NORMAL;")
+                self._conn.execute("PRAGMA temp_store=MEMORY;")
+            else:
+                self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._init_schema()
-            self._recover_interrupted_tasks()
+            if recover_on_init:
+                self._recover_interrupted_tasks()
 
     def close(self) -> None:
         with self._lock:
@@ -95,6 +107,12 @@ class PipelineDB:
                 message TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS worker_heartbeats (
+                role TEXT PRIMARY KEY,
+                info_json TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
             """
         )
         self._conn.commit()
@@ -107,7 +125,27 @@ class PipelineDB:
             SET stage = 'queued',
                 message = 'Восстановлено после перезапуска',
                 updated_at = ?
-            WHERE stage IN ('downloading', 'transcoding', 'extracting', 'cleaning')
+            WHERE stage = 'downloading'
+            """,
+            (now,),
+        )
+        self._conn.execute(
+            """
+            UPDATE tasks
+            SET stage = 'downloaded',
+                message = 'Восстановлено (готово к перекодированию)',
+                updated_at = ?
+            WHERE stage = 'transcoding'
+            """,
+            (now,),
+        )
+        self._conn.execute(
+            """
+            UPDATE tasks
+            SET stage = 'transcoded',
+                message = 'Восстановлено (готово к нарезке стиллов)',
+                updated_at = ?
+            WHERE stage IN ('extracting', 'cleaning')
             """,
             (now,),
         )
@@ -326,8 +364,14 @@ class PipelineDB:
         clauses: list[str] = []
         params: list[Any] = []
         if stage and stage != "all":
-            clauses.append("stage = ?")
-            params.append(stage)
+            parts = [s.strip() for s in stage.split(",") if s.strip()]
+            if len(parts) == 1:
+                clauses.append("stage = ?")
+                params.append(parts[0])
+            elif parts:
+                ph = ",".join("?" for _ in parts)
+                clauses.append(f"stage IN ({ph})")
+                params.extend(parts)
         if search.strip():
             like = f"%{search.strip()}%"
             clauses.append("(item_id LIKE ? OR certificate_number LIKE ? OR title LIKE ? OR original_title LIKE ?)")
@@ -341,12 +385,14 @@ class PipelineDB:
                     WHEN 'transcoding' THEN 1
                     WHEN 'extracting' THEN 2
                     WHEN 'cleaning' THEN 3
-                    WHEN 'queued' THEN 4
-                    WHEN 'failed' THEN 5
-                    WHEN 'paused' THEN 6
-                    WHEN 'completed' THEN 7
-                    WHEN 'skipped' THEN 8
-                    ELSE 9
+                    WHEN 'downloaded' THEN 4
+                    WHEN 'transcoded' THEN 5
+                    WHEN 'queued' THEN 6
+                    WHEN 'failed' THEN 7
+                    WHEN 'paused' THEN 8
+                    WHEN 'completed' THEN 9
+                    WHEN 'skipped' THEN 10
+                    ELSE 11
                 END,
                 id ASC
             LIMIT ? OFFSET ?
@@ -493,6 +539,117 @@ class PipelineDB:
             cur = self._conn.execute("DELETE FROM tasks")
             self._conn.commit()
             return cur.rowcount
+
+    def claim_next_task(
+        self,
+        from_stage: str,
+        to_stage: str,
+        active_message: str = "",
+    ) -> Optional[TaskRecord]:
+        """Atomically claim the oldest task in `from_stage` and move it to `to_stage` across processes."""
+        now = _utc_now()
+        with self._lock:
+            self._conn.commit()
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT * FROM tasks WHERE stage = ? ORDER BY id ASC LIMIT 1",
+                    (from_stage,),
+                ).fetchone()
+                if not row:
+                    self._conn.commit()
+                    return None
+                task_id = int(row["id"])
+                if active_message:
+                    self._conn.execute(
+                        "UPDATE tasks SET stage = ?, message = ?, updated_at = ? WHERE id = ?",
+                        (to_stage, active_message, now, task_id),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE tasks SET stage = ?, updated_at = ? WHERE id = ?",
+                        (to_stage, now, task_id),
+                    )
+                updated_row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                self._conn.commit()
+                return self._row_to_task(updated_row) if updated_row else None
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def is_queue_enabled(self) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT value_json FROM settings_kv WHERE key = 'queue_enabled'").fetchone()
+            if not row:
+                return False
+            try:
+                return bool(json.loads(row["value_json"]))
+            except Exception:
+                return False
+
+    def set_queue_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO settings_kv(key, value_json)
+                VALUES ('queue_enabled', ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+                """,
+                ("true" if enabled else "false",),
+            )
+            self._conn.commit()
+
+    def touch_heartbeat(self, role: str, info: Optional[dict[str, Any]] = None) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO worker_heartbeats(role, info_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(role) DO UPDATE SET info_json = excluded.info_json, updated_at = excluded.updated_at
+                """,
+                (role, json.dumps(info or {}, ensure_ascii=False), time.time()),
+            )
+            self._conn.commit()
+
+    def get_heartbeats(self, max_age_sec: float = 15.0) -> dict[str, dict[str, Any]]:
+        now = time.time()
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            rows = self._conn.execute("SELECT role, info_json, updated_at FROM worker_heartbeats").fetchall()
+            for r in rows:
+                age = now - float(r["updated_at"] or 0.0)
+                if age <= max_age_sec:
+                    try:
+                        info = json.loads(r["info_json"] or "{}")
+                    except ValueError:
+                        info = {}
+                    out[str(r["role"])] = {"online": True, "age_sec": round(age, 1), **info}
+        return out
+
+    def has_active_or_pending_work(self) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM tasks
+                WHERE stage IN (
+                    'queued', 'downloading', 'downloaded',
+                    'transcoding', 'transcoded', 'extracting', 'cleaning'
+                )
+                LIMIT 1
+                """
+            ).fetchone()
+            return row is not None
+
+    def tasks_updated_since(self, last_updated_at: str) -> list[TaskRecord]:
+        with self._lock:
+            if not last_updated_at:
+                rows = self._conn.execute("SELECT * FROM tasks ORDER BY updated_at DESC LIMIT 50").fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM tasks WHERE updated_at >= ? ORDER BY updated_at ASC LIMIT 200",
+                    (last_updated_at,),
+                ).fetchall()
+            return [self._row_to_task(r) for r in rows]
 
     def delete_task(self, task_id: int) -> bool:
         with self._lock:

@@ -44,6 +44,7 @@ from app.models import (
     SettingsUpdate,
 )
 from app.network import check_network_status, fetch_external_ip_info
+from app.providers.aria2_rpc import Aria2RpcClient
 from app.providers.base import ProviderAuthError
 from app.providers.bencode import extract_torrent_metadata, is_torrent_bytes
 from app.providers.kinopub import KinopubProvider
@@ -325,12 +326,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        await worker.start_background_sync(persistent=True)
         yield
         await browser_auth.shutdown()
         await worker.pause()
+        await worker.stop_background_sync()
         db.close()
 
-    app = FastAPI(title="KadroPipeline", version="2.6.0", lifespan=lifespan)
+    app = FastAPI(title="KadroPipeline", version="3.0.0", lifespan=lifespan)
     app.state.db = db
     app.state.vault = vault
     app.state.worker = worker
@@ -356,8 +359,29 @@ def create_app(
         saved_torrents_count = (
             len(list(active_torrents_dir.glob("*.torrent"))) if active_torrents_dir.is_dir() else 0
         )
+        binaries = resolver.status_dict()
+        rpc = Aria2RpcClient.from_env()
+        rpc_ok = await asyncio.to_thread(rpc.ping, 1.5) if rpc is not None else False
+        if rpc_ok:
+            binaries["aria2c_rpc_ok"] = True
+            binaries["torrent_ready"] = True
+            binaries["all_ready"] = bool(binaries["ffmpeg_ok"])
+        else:
+            binaries["aria2c_rpc_ok"] = False
+        hbs = db.get_heartbeats(max_age_sec=15.0)
+        is_multi = worker.role == "downloader" or rpc is not None
+        services = {
+            "mode": "multi" if is_multi else "single",
+            "role": worker.role,
+            "bittorrent_rpc": rpc_ok,
+            "transcoder_online": bool(hbs.get("transcoder", {}).get("online")) if is_multi else True,
+            "stills_online": bool(hbs.get("stills", {}).get("online")) if is_multi else True,
+            "parallel_downloads": int(settings.parallel_downloads or 2),
+            "heartbeats": hbs,
+        }
         return {
-            "binaries": resolver.status_dict(),
+            "binaries": binaries,
+            "services": services,
             "disks": {
                 "disk1": get_disk_usage(settings.disk1_path),
                 "disk2": get_disk_usage(settings.disk2_path),
@@ -1022,4 +1046,13 @@ def create_app(
     return app
 
 
-app = create_app()
+_default_app: Optional[FastAPI] = None
+
+
+def __getattr__(name: str) -> Any:
+    global _default_app
+    if name == "app":
+        if _default_app is None:
+            _default_app = create_app()
+        return _default_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
