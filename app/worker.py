@@ -9,9 +9,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Optional
 
-from app.config import BinaryResolver
-from app.csv_parser import check_item_disk_state
+from app.config import BinaryResolver, normalize_runtime_path
 from app.db import PipelineDB
+from app.media.disk_state import is_disk2_ready, is_disk3_ready
 from app.media.probe import probe_media
 from app.media.stills_extractor import extract_stills_to_disk3
 from app.media.transcoder import transcode_to_disk2
@@ -49,7 +49,8 @@ class PipelineWorker:
         self._cancel_event = threading.Event()
         self._last_progress_emit = 0.0
         self._last_vpn_reason = ""
-        self._auth_pause_reason = ""
+        self._last_queue_alert = ""
+        self._last_auth_error: Optional[tuple[str, str]] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     @property
@@ -66,6 +67,7 @@ class PipelineWorker:
             "current_task_id": self._current_task_id,
             "counts": self.db.task_counts(),
             "vpn_alert": self._last_vpn_reason,
+            "queue_alert": self._last_queue_alert,
         }
 
     async def _emit(self, payload: dict[str, Any]) -> None:
@@ -100,7 +102,8 @@ class PipelineWorker:
         self._cancel_event.clear()
         self._running = True
         self._last_vpn_reason = ""
-        self._auth_pause_reason = ""
+        self._last_queue_alert = ""
+        self._last_auth_error = None
         await self._emit({"type": "queue_state", "state": self.state_dict()})
         self._loop_task = asyncio.create_task(self._run_loop())
 
@@ -115,10 +118,19 @@ class PipelineWorker:
         await self._emit({"type": "queue_state", "state": self.state_dict()})
 
     async def _run_loop(self) -> None:
+        blocked_providers: set[str] = set()
         try:
             while self._running:
                 settings = self.db.get_settings()
-                task = self.db.next_queued_task()
+                resolver = BinaryResolver(settings)
+
+                def _has_local_rt(cand: TaskRecord) -> bool:
+                    return RuTrackerProvider(settings, self.vault, resolver).has_local_torrent(cand)
+
+                task = self.db.next_queued_task(
+                    exclude_providers=blocked_providers or None,
+                    local_torrent_checker=_has_local_rt,
+                )
                 if not task:
                     self._running = False
                     break
@@ -134,16 +146,24 @@ class PipelineWorker:
                     self._last_vpn_reason = ""
 
                 self._current_task_id = task.id
+                self._last_auth_error = None
                 await self._emit({"type": "queue_state", "state": self.state_dict()})
                 try:
-                    await self.process_single_task(task.id, settings=settings)
-                    if self._auth_pause_reason:
-                        reason = self._auth_pause_reason
-                        self._auth_pause_reason = ""
-                        self._last_vpn_reason = reason
-                        self._running = False
-                        await self._emit({"type": "vpn_alert", "reason": reason})
-                        break
+                    await self.process_single_task(task.id, settings=settings, resolver_override=resolver)
+                    if self._last_auth_error:
+                        bad_prov, bad_msg = self._last_auth_error
+                        self._last_auth_error = None
+                        blocked_providers.add(bad_prov)
+                        self._last_queue_alert = (
+                            f"Площадка «{bad_prov}» требует входа ({bad_msg}) — остальные площадки и локальные .torrent продолжают работу."
+                        )
+                        await self._emit(
+                            {
+                                "type": "queue_alert",
+                                "provider": bad_prov,
+                                "reason": self._last_queue_alert,
+                            }
+                        )
                 except InterruptedError:
                     self.db.update_task(task.id, stage="queued", message="Приостановлено пользователем")
                     break
@@ -165,19 +185,6 @@ class PipelineWorker:
             self.db.add_log(task.id, f"Не удалось удалить исходник {source_path.name}: {exc}", level="WARN")
         return False
 
-    def _is_disk2_valid(self, path: Path) -> bool:
-        return path.is_file() and path.stat().st_size > 1024
-
-    def _is_disk3_valid(self, folder: Path) -> bool:
-        job_file = folder / "job.json"
-        if not job_file.is_file():
-            return False
-        try:
-            data = json.loads(job_file.read_text(encoding="utf-8"))
-            return data.get("status") == "awaiting_visual_review"
-        except (OSError, ValueError):
-            return False
-
     async def process_single_task(
         self,
         task_id: int,
@@ -191,9 +198,9 @@ class PipelineWorker:
         if not task:
             raise ValueError(f"Task {task_id} not found")
 
-        disk1 = Path(cfg.disk1_path)
-        disk2 = Path(cfg.disk2_path)
-        disk3 = Path(cfg.disk3_path)
+        disk1 = Path(normalize_runtime_path(cfg.disk1_path))
+        disk2 = Path(normalize_runtime_path(cfg.disk2_path))
+        disk3 = Path(normalize_runtime_path(cfg.disk3_path))
         for d in (disk1, disk2, disk3):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -202,8 +209,8 @@ class PipelineWorker:
 
         # 0. Deduplication check
         if not cfg.overwrite_existing:
-            d2_done = self._is_disk2_valid(dest_d2)
-            d3_done = self._is_disk3_valid(dest_d3)
+            d2_done = is_disk2_ready(dest_d2)
+            d3_done = is_disk3_ready(dest_d3)
             if d2_done and d3_done:
                 existing_d1 = find_existing_disk1_source(str(disk1), task.item_id)
                 deleted = False
@@ -268,7 +275,7 @@ class PipelineWorker:
                 await self._emit({"type": "task_updated", "task": updated.model_dump()})
                 return updated
             except ProviderAuthError as exc:
-                self._auth_pause_reason = f"Очередь приостановлена ({task.provider}): {exc}"
+                self._last_auth_error = (task.provider, str(exc))
                 return self._fail_task(task, str(exc))
             except Exception as exc:
                 return await self._handle_retry_or_fail(task, cfg, f"Ошибка получения источника: {exc}")
@@ -325,7 +332,7 @@ class PipelineWorker:
             except InterruptedError:
                 raise
             except ProviderAuthError as exc:
-                self._auth_pause_reason = f"Очередь приостановлена ({task.provider}): {exc}"
+                self._last_auth_error = (task.provider, str(exc))
                 return self._fail_task(task, str(exc))
             except ProviderError as exc:
                 if not exc.retryable:
@@ -357,7 +364,7 @@ class PipelineWorker:
             return self._fail_task(task, f"Не удалось прочитать видеофайл {source_path.name}: {exc}")
 
         # 2. Stage 2 — Disk 2 (Transcode to 480p @ 8fps H.264 SDR + 48kHz Mono AAC)
-        if cfg.overwrite_existing or not self._is_disk2_valid(dest_d2):
+        if cfg.overwrite_existing or not is_disk2_ready(dest_d2):
             task = self.db.update_task(
                 task.id,
                 stage="transcoding",
@@ -380,6 +387,7 @@ class PipelineWorker:
                     cfg,
                     _tr_cb,
                     self._cancel_event,
+                    media_info,
                 )
             except InterruptedError:
                 raise
@@ -398,8 +406,8 @@ class PipelineWorker:
             task = self.db.update_task(task.id, transcode_progress=100.0, disk2_path=str(dest_d2)) or task
             self.db.add_log(task.id, "Дедуп: файл на Диске 2 уже готов — пропускаю этап перекодирования.")
 
-        # 3. Stage 3 — Disk 3 (Extract stills from Disk 1 source, preserving Kadroteka layout)
-        if cfg.overwrite_existing or not self._is_disk3_valid(dest_d3):
+        # 3. Stage 3 — Disk 3 (Extract flat lossless .webp stills from Disk 1 source)
+        if cfg.overwrite_existing or not is_disk3_ready(dest_d3):
             if cfg.overwrite_existing and dest_d3.exists():
                 shutil.rmtree(dest_d3, ignore_errors=True)
             task = self.db.update_task(
@@ -431,13 +439,14 @@ class PipelineWorker:
                     _st_cb,
                     self._cancel_event,
                     cfg.stills_only_sharpest,
+                    cfg.stills_contact_sheets,
                 )
             except InterruptedError:
                 raise
             except Exception as exc:
                 return self._fail_task(task, f"Ошибка нарезки стиллов: {exc}")
 
-            total_frames = sum(int(c.get("candidates") or 0) for c in job_res.get("chunks", []))
+            total_frames = int(job_res.get("frame_count") or len(job_res.get("frames") or []))
             task = self.db.update_task(
                 task.id,
                 stills_progress=100.0,
@@ -452,7 +461,7 @@ class PipelineWorker:
 
         # 4. Stage 4 — Immediate cleanup of heavy Disk 1 source after Disk 2 & Disk 3 succeed
         deleted = False
-        if cfg.delete_source_after_processing and self._is_disk2_valid(dest_d2) and self._is_disk3_valid(dest_d3):
+        if cfg.delete_source_after_processing and is_disk2_ready(dest_d2) and is_disk3_ready(dest_d3):
             self.db.update_task(task.id, stage="cleaning", message="Очистка исходника на Диске 1...")
             deleted = self._safe_delete_source(task, source_path)
 

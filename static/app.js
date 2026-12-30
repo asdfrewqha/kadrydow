@@ -192,6 +192,7 @@ async function loadSettings() {
   $("chkTonemapHdr").checked = !!s.tonemap_hdr_to_sdr;
   $("chkOverwrite").checked = !!s.overwrite_existing;
   if ($("chkOnlySharpest")) $("chkOnlySharpest").checked = !!s.stills_only_sharpest;
+  if ($("chkContactSheets")) $("chkContactSheets").checked = !!s.stills_contact_sheets;
   $("chkVpnGuard").checked = !!s.vpn_require_active;
 }
 
@@ -205,6 +206,7 @@ async function saveSettings() {
       tonemap_hdr_to_sdr: $("chkTonemapHdr").checked,
       overwrite_existing: $("chkOverwrite").checked,
       stills_only_sharpest: $("chkOnlySharpest") ? $("chkOnlySharpest").checked : false,
+      stills_contact_sheets: $("chkContactSheets") ? $("chkContactSheets").checked : false,
       vpn_require_active: $("chkVpnGuard").checked,
     };
     state.settings = await api("/api/settings", {
@@ -838,6 +840,7 @@ function updateQueueState(q) {
   const c = state.counts || {};
   $("queueSummary").textContent = `Всего: ${c.total || 0} · Очередь: ${c.queued || 0} · Готово: ${c.completed || 0} · Ошибок: ${c.failed || 0}`;
   if (q.vpn_alert) showAlert(q.vpn_alert);
+  else if (q.queue_alert) showAlert(q.queue_alert);
 }
 
 function progressBar(pct, activeStage, targetStage, isErr) {
@@ -939,6 +942,8 @@ function connectWs() {
       } else if (msg.type === "vpn_alert") {
         showAlert(msg.reason || "VPN отключился — очередь остановлена.");
         loadVpnStatus();
+      } else if (msg.type === "queue_alert") {
+        showAlert(msg.reason || "Площадка требует входа — остальные задачи продолжают работу.");
       } else if (msg.type === "components_install" || msg.type === "ffmpeg_install") {
         $("ffmpegLabel").textContent = msg.state.message || "Установка...";
         if (!msg.state.busy) {
