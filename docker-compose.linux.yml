@@ -1,5 +1,17 @@
 services:
-  kadro:
+  bittorrent:
+    volumes:
+      - /mnt:/mnt
+      - /media:/media
+  web:
+    volumes:
+      - /mnt:/mnt
+      - /media:/media
+  transcoder:
+    volumes:
+      - /mnt:/mnt
+      - /media:/media
+  stills:
     volumes:
       - /mnt:/mnt
       - /media:/media

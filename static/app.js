@@ -17,7 +17,9 @@ const state = {
 const STAGE_LABELS = {
   queued: ["В очереди", ""],
   downloading: ["Скачивание", "info"],
+  downloaded: ["Ожидает сжатия", "info"],
   transcoding: ["Сжатие", "info"],
+  transcoded: ["Ожидает стиллов", "info"],
   extracting: ["Стиллы", "info"],
   cleaning: ["Очистка", "info"],
   completed: ["Готово", "ok"],
@@ -82,12 +84,21 @@ async function loadSystemStatus() {
     }
 
     const b = data.binaries || {};
+    const svc = data.services || {};
     const inst = data.components_install || data.ffmpeg_install || {};
     const allOk = !!b.all_ready;
-    $("ffmpegDot").className = "dot " + (allOk ? "ok" : b.ffmpeg_ok ? "warn" : "err");
+    const isMulti = svc.mode === "multi";
+    const multiAllOnline = isMulti ? !!(svc.bittorrent_rpc && svc.transcoder_online && svc.stills_online && b.ffmpeg_ok) : allOk;
+    $("ffmpegDot").className = "dot " + (multiAllOnline ? "ok" : b.ffmpeg_ok ? "warn" : "err");
 
     if (inst.busy) {
       $("ffmpegLabel").textContent = inst.message || "Установка компонентов...";
+      $("installAllBtn").classList.add("hidden");
+    } else if (isMulti) {
+      const bt = svc.bittorrent_rpc ? "✓" : "✗";
+      const ff = svc.transcoder_online ? "✓" : "…";
+      const st = svc.stills_online ? "✓" : "…";
+      $("ffmpegLabel").textContent = `Docker 4×: Web ✓ · BT ${bt} · FFmpeg ${ff} · Стиллы ${st}`;
       $("installAllBtn").classList.add("hidden");
     } else if (allOk) {
       const torLabel = b.aria2c_ok ? "aria2c ✓" : "libtorrent ✓";
@@ -194,10 +205,18 @@ async function loadSettings() {
   if ($("chkOnlySharpest")) $("chkOnlySharpest").checked = !!s.stills_only_sharpest;
   if ($("chkContactSheets")) $("chkContactSheets").checked = !!s.stills_contact_sheets;
   $("chkVpnGuard").checked = !!s.vpn_require_active;
+  if ($("parallelDownloadsInput")) $("parallelDownloadsInput").value = String(s.parallel_downloads ?? 2);
+  if ($("dlTimeoutMinInput")) $("dlTimeoutMinInput").value = String(Math.max(1, Math.round((s.download_timeout_seconds ?? 1800) / 60)));
+  if ($("stallTimeoutMinInput")) $("stallTimeoutMinInput").value = String(Math.max(1, Math.round((s.stall_timeout_seconds ?? 180) / 60)));
+  if ($("procTimeoutMinInput")) $("procTimeoutMinInput").value = String(Math.max(1, Math.round((s.processing_timeout_seconds ?? 2700) / 60)));
 }
 
 async function saveSettings() {
   try {
+    const par = Math.max(1, Math.min(8, Number($("parallelDownloadsInput")?.value || 2)));
+    const dlMin = Math.max(1, Math.min(480, Number($("dlTimeoutMinInput")?.value || 30)));
+    const stMin = Math.max(1, Math.min(60, Number($("stallTimeoutMinInput")?.value || 3)));
+    const prMin = Math.max(1, Math.min(480, Number($("procTimeoutMinInput")?.value || 45)));
     const payload = {
       disk1_path: $("disk1Input").value.trim(),
       disk2_path: $("disk2Input").value.trim(),
@@ -208,6 +227,10 @@ async function saveSettings() {
       stills_only_sharpest: $("chkOnlySharpest") ? $("chkOnlySharpest").checked : false,
       stills_contact_sheets: $("chkContactSheets") ? $("chkContactSheets").checked : false,
       vpn_require_active: $("chkVpnGuard").checked,
+      parallel_downloads: par,
+      download_timeout_seconds: dlMin * 60,
+      stall_timeout_seconds: stMin * 60,
+      processing_timeout_seconds: prMin * 60,
     };
     state.settings = await api("/api/settings", {
       method: "PUT",
@@ -875,7 +898,9 @@ function updateQueueState(q) {
   $("startQueueBtn").classList.toggle("hidden", state.queueRunning);
   $("pauseQueueBtn").classList.toggle("hidden", !state.queueRunning);
   const c = state.counts || {};
-  $("queueSummary").textContent = `Всего: ${c.total || 0} · Очередь: ${c.queued || 0} · Готово: ${c.completed || 0} · Ошибок: ${c.failed || 0}`;
+  const activeDl = Number(q.active_downloads || 0);
+  const parTag = activeDl > 0 ? ` · Загрузок: ${activeDl}` : "";
+  $("queueSummary").textContent = `Всего: ${c.total || 0} · Очередь: ${c.queued || 0} · Готово: ${c.completed || 0} · Ошибок: ${c.failed || 0}${parTag}`;
   if (q.vpn_alert) showAlert(q.vpn_alert);
   else if (q.queue_alert) showAlert(q.queue_alert);
 }

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>KadroPipeline — Автоматический конвейер фильмов</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2.6.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=3.0.0" />
 </head>
 <body>
   <header class="topbar">
@@ -85,6 +85,25 @@
           <label class="toggle"><input type="checkbox" id="chkOnlySharpest" /> Сохранять на Диск 3 только 1 самый резкий кадр на план (без c1/c2/c3 дублей)</label>
           <label class="toggle"><input type="checkbox" id="chkContactSheets" /> Создавать обзорные листы contact-sheet-*.jpg на Диске 3</label>
           <label class="toggle"><input type="checkbox" id="chkVpnGuard" /> Стоп-кран очереди без активного VPN</label>
+        </div>
+
+        <div class="timeouts-grid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; margin-top:10px;">
+          <label style="display:flex; flex-direction:column; gap:4px; font-size:12px;">
+            <span class="muted">Параллельных загрузок (1–8)</span>
+            <input type="number" id="parallelDownloadsInput" min="1" max="8" value="2" />
+          </label>
+          <label style="display:flex; flex-direction:column; gap:4px; font-size:12px;">
+            <span class="muted">Таймаут загрузки (мин)</span>
+            <input type="number" id="dlTimeoutMinInput" min="1" max="480" value="30" />
+          </label>
+          <label style="display:flex; flex-direction:column; gap:4px; font-size:12px;">
+            <span class="muted">Таймаут зависания (мин)</span>
+            <input type="number" id="stallTimeoutMinInput" min="1" max="60" value="3" />
+          </label>
+          <label style="display:flex; flex-direction:column; gap:4px; font-size:12px;">
+            <span class="muted">Таймаут сжатия/стиллов (мин)</span>
+            <input type="number" id="procTimeoutMinInput" min="1" max="480" value="45" />
+          </label>
         </div>
 
         <div class="card-footer">
@@ -178,8 +197,8 @@
         <button class="tab active" data-stage="all">Все</button>
         <button class="tab" data-stage="queued">В очереди</button>
         <button class="tab" data-stage="downloading">Скачивание</button>
-        <button class="tab" data-stage="transcoding">Сжатие</button>
-        <button class="tab" data-stage="extracting">Стиллы</button>
+        <button class="tab" data-stage="downloaded,transcoding">Сжатие</button>
+        <button class="tab" data-stage="transcoded,extracting,cleaning">Стиллы</button>
         <button class="tab" data-stage="completed">Готово</button>
         <button class="tab" data-stage="skipped">Пропущено</button>
         <button class="tab" data-stage="failed">Ошибки</button>
@@ -253,6 +272,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2.6.0"></script>
+  <script src="/static/app.js?v=3.0.0"></script>
 </body>
 </html>

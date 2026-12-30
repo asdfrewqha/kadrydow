@@ -19,7 +19,7 @@ if [[ "${OS_NAME}" == "Darwin" ]]; then
 fi
 
 echo "Запускаю KadroPipeline в Docker Compose (${OVERRIDE_FILE})..."
-docker compose -f docker-compose.yml -f "${OVERRIDE_FILE}" up -d --build
+docker compose -f docker-compose.yml -f "${OVERRIDE_FILE}" up -d --build --remove-orphans
 
 PORT="8780"
 if [[ -f ".env" ]]; then

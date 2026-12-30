@@ -371,8 +371,23 @@ def _timestamps(stderr: bytes) -> tuple[list[int], Optional[Fraction]]:
     return pts, Fraction(bases[0]) if bases else None
 
 
+def _remaining_timeout(deadline: Optional[float], cap: int = 1800) -> int:
+    if deadline is None:
+        return cap
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("Превышен таймаут нарезки стиллов")
+    return max(1, min(cap, int(rem)))
+
+
 def _detect_cuts(
-    path: Path, start: float, duration: float, threshold: float, origin: float, resolver: BinaryResolver
+    path: Path,
+    start: float,
+    duration: float,
+    threshold: float,
+    origin: float,
+    resolver: BinaryResolver,
+    deadline: Optional[float] = None,
 ) -> list[float]:
     ffmpeg, _ = resolver.require_ffmpeg()
     env = resolver.subprocess_env()
@@ -405,6 +420,7 @@ def _detect_cuts(
                 "-",
             ],
             env=env,
+            timeout=_remaining_timeout(deadline, 1800),
         )
         pts, tb = _timestamps(result.stderr)
         if not pts or tb is None:
@@ -429,6 +445,7 @@ def _extract_single_frame(
     resolver: BinaryResolver,
     pre_vf: str = "",
     post_scale: Optional[str] = None,
+    deadline: Optional[float] = None,
 ) -> tuple[Image.Image, int, Fraction]:
     """Extract one frame with exact -copyts/select fallback + broken-DTS fallback."""
     ffmpeg, _ = resolver.require_ffmpeg()
@@ -447,11 +464,13 @@ def _extract_single_frame(
                 "-f", "image2pipe", "-c:v", "png", "-",
             ],
             env=env,
-            timeout=120,
+            timeout=_remaining_timeout(deadline, 120),
         )
         pts, tb = _timestamps(res.stderr)
         if res.stdout and pts and tb is not None and abs(float(pts[0] * tb) - (origin + position)) <= 0.1:
             return Image.open(io.BytesIO(res.stdout)).convert("RGB"), pts[0], tb
+    except TimeoutError:
+        raise
     except Exception:
         pass
 
@@ -467,11 +486,13 @@ def _extract_single_frame(
                 "-f", "image2pipe", "-c:v", "png", "-",
             ],
             env=env,
-            timeout=180,
+            timeout=_remaining_timeout(deadline, 180),
         )
         pts, tb = _timestamps(res.stderr)
         if res.stdout and pts and tb is not None:
             return Image.open(io.BytesIO(res.stdout)).convert("RGB"), pts[0], tb
+    except TimeoutError:
+        raise
     except Exception:
         pass
 
@@ -486,13 +507,15 @@ def _extract_single_frame(
                 "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-",
             ],
             env=env,
-            timeout=120,
+            timeout=_remaining_timeout(deadline, 120),
         )
         if res.stdout:
             pts, tb = _timestamps(res.stderr)
             if pts and tb is not None:
                 return Image.open(io.BytesIO(res.stdout)).convert("RGB"), pts[0], tb
             return Image.open(io.BytesIO(res.stdout)).convert("RGB"), int(round(position * 1000)), Fraction(1, 1000)
+    except TimeoutError:
+        raise
     except Exception:
         pass
 
@@ -506,7 +529,7 @@ def _extract_single_frame(
             "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-",
         ],
         env=env,
-        timeout=120,
+        timeout=_remaining_timeout(deadline, 120),
     )
     if not res.stdout:
         raise ValueError(f"No frame decoded at position {position:.3f}s")
@@ -523,6 +546,7 @@ def _batch_frames(
     resolver: BinaryResolver,
     pre_vf: str = "",
     post_scale: Optional[str] = None,
+    deadline: Optional[float] = None,
 ) -> dict[float, tuple[Path, int, Fraction]]:
     """Decode contiguous interval once inside temporary _batch/; returns position -> (png_path, pts, tb)."""
     ffmpeg, _ = resolver.require_ffmpeg()
@@ -555,6 +579,7 @@ def _batch_frames(
             "-fps_mode", "passthrough", "-c:v", "png", str(folder / "%06d.png"),
         ],
         env=env,
+        timeout=_remaining_timeout(deadline, 1800),
     )
     pts, tb = _timestamps(result.stderr)
     images = sorted(p for p in folder.glob("*.png") if not p.name.startswith("."))
@@ -695,13 +720,14 @@ def _extract_chunk(
     verified_digest: str,
     cancel_event: Optional[threading.Event] = None,
     only_sharpest: bool = False,
+    deadline: Optional[float] = None,
 ) -> dict[str, Any]:
     metadata = verified_metadata
     stream = metadata["streams"][0]
     vf, color = resilient_color_policy(stream, resolver, assume_bt709, tonemap_hdr)
     pre_vf, post_scale = _build_stills_geometry_filters(stream, max_width)
     origin = float(metadata["timeline"]["first_pts_seconds"])
-    boundaries = [start] + _detect_cuts(path, start, duration, threshold, origin, resolver) + [start + duration]
+    boundaries = [start] + _detect_cuts(path, start, duration, threshold, origin, resolver, deadline=deadline) + [start + duration]
 
     output.mkdir(parents=True, exist_ok=False)
     (output / "frames").mkdir()
@@ -716,7 +742,12 @@ def _extract_chunk(
 
     batch_map: Optional[dict[float, tuple[Path, int, Fraction]]] = None
     try:
-        batch_map = _batch_frames(path, positions, vf, max_width, origin, output, resolver, pre_vf=pre_vf, post_scale=post_scale)
+        batch_map = _batch_frames(
+            path, positions, vf, max_width, origin, output, resolver, pre_vf=pre_vf, post_scale=post_scale, deadline=deadline
+        )
+    except TimeoutError:
+        shutil.rmtree(output / "_batch", ignore_errors=True)
+        raise
     except Exception:
         shutil.rmtree(output / "_batch", ignore_errors=True)
         batch_map = None
@@ -741,8 +772,18 @@ def _extract_chunk(
                 else:
                     try:
                         im, pts, tb = _extract_single_frame(
-                            path, requested, vf, max_width, origin, resolver, pre_vf=pre_vf, post_scale=post_scale
+                            path,
+                            requested,
+                            vf,
+                            max_width,
+                            origin,
+                            resolver,
+                            pre_vf=pre_vf,
+                            post_scale=post_scale,
+                            deadline=deadline,
                         )
+                    except TimeoutError:
+                        raise
                     except Exception:
                         continue
                     decoded_sec = float(pts * tb) - origin
@@ -1025,10 +1066,12 @@ def extract_stills_to_disk3(
     cancel_event: Optional[threading.Event] = None,
     only_sharpest: bool = False,
     generate_contact_sheets: bool = False,
+    timeout_seconds: int = 2700,
 ) -> dict[str, Any]:
     """Extract high-res lossless .webp stills directly into `{output_dir}/p0001w01c1.webp`."""
     source = Path(source).resolve()
     output_dir = Path(output_dir).resolve()
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
     if not math.isfinite(chunk_seconds) or not 1 <= chunk_seconds <= 600:
         raise ValueError("Chunk duration must be 1-600 seconds")
 
@@ -1172,6 +1215,7 @@ def extract_stills_to_disk3(
                 verified_digest=fingerprint,
                 cancel_event=cancel_event,
                 only_sharpest=only_sharpest,
+                deadline=deadline,
             )
         except Exception as exc:
             chunk["status"] = "failed"

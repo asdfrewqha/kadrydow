@@ -1,4 +1,13 @@
 services:
-  kadro:
+  bittorrent:
+    volumes:
+      - /run/desktop/mnt/host:/host_drives
+  web:
+    volumes:
+      - /run/desktop/mnt/host:/host_drives
+  transcoder:
+    volumes:
+      - /run/desktop/mnt/host:/host_drives
+  stills:
     volumes:
       - /run/desktop/mnt/host:/host_drives
