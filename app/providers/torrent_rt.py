@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from app.config import DATA_DIR, TORRENTS_DIR, has_libtorrent, sanitize_filename
+from app.config import DATA_DIR, TORRENTS_DIR, has_libtorrent, normalize_runtime_path, sanitize_filename
 from app.models import TaskRecord
 from app.providers.base import (
     DownloadProvider,
@@ -83,8 +83,9 @@ class RuTrackerProvider(DownloadProvider):
     ) -> Optional[Path]:
         """Look for a user-supplied .torrent file on Disk 1 or data/torrents/ before hitting the network."""
         search_dirs: list[Path] = [torrents_dir if torrents_dir is not None else TORRENTS_DIR]
-        if self.settings.disk1_path:
-            search_dirs.append(Path(self.settings.disk1_path))
+        d1_str = normalize_runtime_path(self.settings.disk1_path)
+        if d1_str:
+            search_dirs.append(Path(d1_str))
 
         exact_names = [f"{task.item_id}.torrent", f"{task.certificate_number}.torrent"]
         if task.source_id:
@@ -126,6 +127,11 @@ class RuTrackerProvider(DownloadProvider):
                     except OSError:
                         continue
         return None
+
+    def has_local_torrent(self, task: TaskRecord, torrents_dir: Optional[Path] = None) -> bool:
+        """Return True if a local .torrent file matching this task is already present."""
+        topic_id = _extract_topic_id(task, required=False)
+        return self._find_local_torrent(task, topic_id, torrents_dir=torrents_dir) is not None
 
     def _get_session_cookies(self) -> dict[str, str]:
         creds = self.vault.get("rutracker")
@@ -773,11 +779,17 @@ class RuTrackerProvider(DownloadProvider):
         ses = lt.session()
         ses.apply_settings({"enable_dht": True, "enable_lsd": True, "enable_upnp": True, "enable_natpmp": True})
         ti = lt.torrent_info(lt.bdecode(torrent_bytes))
-        params = {
-            "ti": ti,
-            "save_path": str(dl_dir),
-            "storage_mode": lt.storage_mode_t.storage_mode_sparse,
-        }
+        if hasattr(lt, "add_torrent_params"):
+            params = lt.add_torrent_params()
+            params.ti = ti
+            params.save_path = str(dl_dir)
+            params.storage_mode = lt.storage_mode_t.storage_mode_sparse
+        else:
+            params = {
+                "ti": ti,
+                "save_path": str(dl_dir),
+                "storage_mode": lt.storage_mode_t.storage_mode_sparse,
+            }
         handle = ses.add_torrent(params)
         # Apply per-file priorities (1-based indices -> 0-based)
         num_files = ti.num_files()

@@ -130,6 +130,7 @@ def transcode_to_disk2(
     settings: AppSettings,
     progress_cb: ProgressCb = None,
     cancel_event: Optional[threading.Event] = None,
+    source_info: Optional[MediaInfo] = None,
 ) -> MediaInfo:
     """Transcode source video (and audio if present) atomically into Disk 2 MP4."""
     source = Path(source).resolve()
@@ -138,7 +139,7 @@ def transcode_to_disk2(
     temp_out = dest_mp4.with_suffix(".mp4.part")
     temp_out.unlink(missing_ok=True)
 
-    info = probe_media(source, resolver, sample_color_frames=True)
+    info = source_info if source_info is not None else probe_media(source, resolver, sample_color_frames=True)
     cmd = build_transcode_command(source, temp_out, info, resolver, settings)
 
     if progress_cb:

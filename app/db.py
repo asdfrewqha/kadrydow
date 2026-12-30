@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 import json
-import os
-import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from app.config import DB_PATH, default_disk_paths, normalize_runtime_path
 from app.models import AppSettings, ParsedCsvRow, TaskRecord
@@ -16,10 +14,6 @@ from app.models import AppSettings, ParsedCsvRow, TaskRecord
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _is_docker_posix() -> bool:
-    return os.environ.get("KADRO_DOCKER") == "1" and os.name != "nt"
 
 
 class PipelineDB:
@@ -369,12 +363,55 @@ class PipelineDB:
             counts["total"] = sum(counts.values())
             return counts
 
-    def next_queued_task(self) -> Optional[TaskRecord]:
+    def find_task_for_torrent(self, topic_id: str, candidate_ids: tuple[str, ...]) -> Optional[TaskRecord]:
+        """Indexed SQL lookup matching a .torrent by topic_id, item_id, or certificate_number."""
+        clean_topic = (topic_id or "").strip()
+        ids = tuple(dict.fromkeys(c.strip() for c in candidate_ids if c and c.strip()))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if clean_topic:
+            clauses.append("source_id = ?")
+            params.append(clean_topic)
+        if ids:
+            ph = ",".join("?" for _ in ids)
+            clauses.append(f"item_id IN ({ph})")
+            params.extend(ids)
+            clauses.append(f"certificate_number IN ({ph})")
+            params.extend(ids)
+        if not clauses:
+            return None
+        sql = f"SELECT * FROM tasks WHERE {' OR '.join(clauses)} ORDER BY id ASC LIMIT 1"
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM tasks WHERE stage = 'queued' ORDER BY id ASC LIMIT 1"
-            ).fetchone()
+            row = self._conn.execute(sql, params).fetchone()
             return self._row_to_task(row) if row else None
+
+    def next_queued_task(
+        self,
+        exclude_providers: Optional[set[str]] = None,
+        local_torrent_checker: Optional[Callable[[TaskRecord], bool]] = None,
+    ) -> Optional[TaskRecord]:
+        """Return next runnable queued task, skipping auth-blocked providers unless a local .torrent exists."""
+        with self._lock:
+            if not exclude_providers:
+                row = self._conn.execute(
+                    "SELECT * FROM tasks WHERE stage = 'queued' ORDER BY id ASC LIMIT 1"
+                ).fetchone()
+                return self._row_to_task(row) if row else None
+
+            rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE stage = 'queued' ORDER BY id ASC"
+            ).fetchall()
+            for r in rows:
+                task = self._row_to_task(r)
+                if task.provider not in exclude_providers:
+                    return task
+                if task.provider == "rutracker" and local_torrent_checker is not None:
+                    try:
+                        if local_torrent_checker(task):
+                            return task
+                    except Exception:
+                        pass
+            return None
 
     def update_task(self, task_id: int, **fields: Any) -> Optional[TaskRecord]:
         allowed = {

@@ -271,27 +271,46 @@ def test_worker_pauses_on_auth_error_and_torrents_upload(tmp_path: Path, monkeyp
         d.mkdir()
     db = PipelineDB(db_path=tmp_path / "w.db")
     vault = CredentialVault(vault_dir=tmp_path / "v", force_file_fallback=True)
-    db.save_settings(AppSettings(disk1_path=str(d1), disk2_path=str(d2), disk3_path=str(d3)))
+    db.save_settings(AppSettings(disk1_path=str(d1), disk2_path=str(d2), disk3_path=str(d3), max_retries=0))
 
     rows = [
         ParsedCsvRow(row_number=2, certificate_number="1001", item_id="1001", title="T1", provider="rutracker", source_id="1820465", classification="ready_verified"),
         ParsedCsvRow(row_number=3, certificate_number="1002", item_id="1002", title="T2", provider="rutracker", source_id="1842606", classification="ready_verified"),
+        ParsedCsvRow(row_number=4, certificate_number="1003", item_id="1003", title="T3", provider="kinogo", source_url="https://mov.kinogo1.biz/1.html", classification="ready_verified"),
     ]
     db.add_tasks_from_csv(rows)
 
     worker = PipelineWorker(db=db, vault=vault)
-    fake_prov = AsyncMock()
-    fake_prov.resolve.side_effect = ProviderAuthError("Cloudflare 403")
-    with patch.object(worker, "_make_provider", return_value=fake_prov):
-        async def _run():
-            await worker.start()
-            await asyncio.wait_for(worker._loop_task, timeout=5)
-        asyncio.run(_run())
+    events: list[dict] = []
+
+    async def _cap(ev: dict):
+        events.append(ev)
+
+    worker._broadcast_cb = _cap
+
+    rt_prov = AsyncMock()
+    rt_prov.resolve.side_effect = ProviderAuthError("Cloudflare 403")
+    kg_prov = AsyncMock()
+    kg_prov.resolve.side_effect = RuntimeError("kinogo ran")
+
+    def _prov_factory(name: str, _s, _r):
+        return rt_prov if name == "rutracker" else kg_prov
+
+    with patch.object(worker, "_make_provider", side_effect=_prov_factory):
+        with patch("app.worker.RuTrackerProvider.has_local_torrent", return_value=False):
+            async def _run():
+                await worker.start()
+                await asyncio.wait_for(worker._loop_task, timeout=10)
+            asyncio.run(_run())
 
     t1 = db.get_task_by_item_id("1001")
     t2 = db.get_task_by_item_id("1002")
+    t3 = db.get_task_by_item_id("1003")
     assert t1 is not None and t1.stage == "failed"
-    assert t2 is not None and t2.stage == "queued", "Second task must remain queued after auth error pauses queue!"
+    assert t2 is not None and t2.stage == "queued", "Unauthenticated RuTracker task must stay queued!"
+    assert t3 is not None and t3.message != "В очереди", "Other providers (kinogo) must keep running despite RuTracker auth error!"
+    assert any(e.get("type") == "queue_alert" for e in events)
+    assert not any(e.get("type") == "vpn_alert" for e in events)
     assert worker.is_running is False
     db.close()
 

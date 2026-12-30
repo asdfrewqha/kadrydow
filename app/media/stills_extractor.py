@@ -1,12 +1,9 @@
-"""Disk 1 -> Disk 3 stills extractor preserving 100% Kadroteka output structure.
+"""Disk 1 -> Disk 3 stills extractor outputting a clean flat folder of ready-to-use .webp stills.
 
-Resilient port of Kadroteka/Project/extract_film.py & extract.py:
-- Uses BinaryResolver (cross-platform ffmpeg/ffprobe)
-- Never aborts on missing color tags (assumes BT.709 SDR)
-- Automatically tone-maps HDR -> SDR (BT.709) instead of failing
-- Tolerates PTS timestamp gaps and DTS-only containers (e.g. old AVI)
-- Falls back from -copyts batch decoding to relative seeking if timestamps are broken
-- Emits identical Kadroteka folder/JSON/CSV/WebP layout
+Stages resumable 5-minute chunks inside a hidden `.work/` directory during extraction, then
+atomically flattens all frames directly into `{disk3}/{item_id}/p0001w01c1.webp` with continuous
+global plan numbering across the entire film, unified `catalog.json` + `editorial.csv`, and zero
+temporary `chunk-*` subfolders or FFmpeg log spam.
 """
 from __future__ import annotations
 
@@ -17,6 +14,7 @@ import json
 import math
 import re
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -29,16 +27,37 @@ import numpy as np
 from PIL import Image, ImageCms, ImageDraw, ImageFont
 
 from app.config import BinaryResolver
+from app.media.disk_state import is_legacy_chunked_disk3
 from app.media.probe import HDR_TRANSFERS, build_hdr_to_sdr_vf
 
 SRGB = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
 ProgressCb = Optional[Callable[[float, str], None]]
+_PLAN_ID_RE = re.compile(r"^p(\d+)(w\d+c\d+)$")
+_CHUNK_DIR_RE = re.compile(r"^chunk-\d+$")
+_SLICE_BYTES = 2 * 1024 * 1024  # 2 MiB slice for fast file fingerprinting
 
 
 def write_json(path: Path, data: Any) -> None:
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temp.replace(path)
+
+
+def compute_fast_media_fingerprint(path: Path) -> str:
+    """Compute a fast SHA-256 fingerprint from file size + 3x2 MiB slices (<10 ms even on 30 GB files)."""
+    size = path.stat().st_size
+    digest = hashlib.sha256()
+    digest.update(struct.pack(">Q", size))
+    with path.open("rb") as handle:
+        if size <= _SLICE_BYTES * 3:
+            for block in iter(lambda: handle.read(_SLICE_BYTES), b""):
+                digest.update(block)
+        else:
+            offsets = (0, max(0, (size // 2) - (_SLICE_BYTES // 2)), max(0, size - _SLICE_BYTES))
+            for off in offsets:
+                handle.seek(off)
+                digest.update(handle.read(_SLICE_BYTES))
+    return digest.hexdigest()
 
 
 def _run_cmd(args: list[str], env: dict[str, str], timeout: int = 1800) -> subprocess.CompletedProcess:
@@ -49,7 +68,7 @@ def _run_cmd(args: list[str], env: dict[str, str], timeout: int = 1800) -> subpr
 
 
 def probe_for_stills(path: Path, resolver: BinaryResolver) -> dict[str, Any]:
-    """Probe video stream, timeline, and color metadata (resilient to gaps and DTS-only)."""
+    """Probe video stream, timeline, and color metadata quickly (no full-movie packet dump unless needed)."""
     _, ffprobe = resolver.require_ffmpeg()
     env = resolver.subprocess_env()
     extra_probe = (
@@ -58,6 +77,7 @@ def probe_for_stills(path: Path, resolver: BinaryResolver) -> dict[str, Any]:
         else []
     )
 
+    # Fast header + first 12 packets probe
     result = _run_cmd(
         [
             str(ffprobe),
@@ -67,6 +87,8 @@ def probe_for_stills(path: Path, resolver: BinaryResolver) -> dict[str, Any]:
             "v:0",
             "-show_streams",
             "-show_format",
+            "-read_intervals",
+            "%+#12",
             "-show_packets",
             "-show_entries",
             "packet=pts,dts,duration",
@@ -116,59 +138,80 @@ def probe_for_stills(path: Path, resolver: BinaryResolver) -> dict[str, Any]:
         rate = Fraction(0)
     fallback = Fraction(1, 1) / rate if rate else Fraction(0)
 
-    raw_packets = data.pop("packets", [])
-    packets: list[tuple[int, int]] = []
-    used_dts_fallback = False
-    for p in raw_packets:
-        ts = p.get("pts")
-        if ts is None:
-            ts = p.get("dts")
+    def _parse_packets(raw_pkts: list[dict[str, Any]]) -> tuple[list[tuple[int, int]], bool]:
+        out: list[tuple[int, int]] = []
+        used_dts = False
+        for p in raw_pkts:
+            ts = p.get("pts")
+            if ts is None:
+                ts = p.get("dts")
+                if ts is not None:
+                    used_dts = True
             if ts is not None:
-                used_dts_fallback = True
-        if ts is not None:
-            dur = int(p.get("duration") or 0)
-            packets.append((int(ts), dur))
+                out.append((int(ts), int(p.get("duration") or 0)))
+        out.sort(key=lambda item: item[0])
+        return out, used_dts
 
-    packets.sort(key=lambda item: item[0])
+    packets, used_dts_fallback = _parse_packets(data.pop("packets", []))
     fmt_duration = 0.0
-    try:
-        fmt_duration = float((data.get("format") or {}).get("duration") or stream.get("duration") or 0.0)
-    except (TypeError, ValueError):
-        fmt_duration = 0.0
+    for cand in ((data.get("format") or {}).get("duration"), stream.get("duration")):
+        try:
+            val = float(cand or 0.0)
+            if val > 0:
+                fmt_duration = val
+                break
+        except (TypeError, ValueError):
+            continue
 
-    if packets:
-        first = packets[0][0] * tb
-        end = max(pts * tb + (duration * tb if duration else fallback) for pts, duration in packets)
-        gaps = [
-            (float((a + dur) * tb - first), float(b * tb - first))
-            for (a, dur), (b, _) in zip(packets, packets[1:])
-            if b * tb - (a * tb + (dur * tb if dur else fallback)) > Fraction(1, 2)
-        ]
-        duration_sec = float(end - first)
-        if duration_sec <= 0 and fmt_duration > 0:
-            duration_sec = fmt_duration
+    first_pts_val = packets[0][0] if packets else int(stream.get("start_pts") or 0)
+    if fmt_duration > 0:
         timeline: dict[str, Any] = {
-            "first_pts": packets[0][0],
+            "first_pts": first_pts_val,
             "time_base": str(tb),
-            "first_pts_seconds": float(first),
-            "duration_seconds": duration_sec,
-            "packet_count": len(packets),
+            "first_pts_seconds": float(first_pts_val * tb),
+            "duration_seconds": fmt_duration,
+            "packet_count": int(stream.get("nb_frames") or 0) or len(packets),
         }
         if used_dts_fallback:
             timeline["used_dts_fallback"] = True
-        if gaps:
-            timeline["gaps_warning"] = gaps[:10]
     else:
-        if fmt_duration <= 0:
+        # Rare fallback: header/stream lacks duration, so scan all packets once
+        full_res = _run_cmd(
+            [
+                str(ffprobe),
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_packets",
+                "-show_entries",
+                "packet=pts,dts,duration",
+                "-of",
+                "json",
+                *extra_probe,
+                str(path),
+            ],
+            env=env,
+        )
+        full_pkts, used_dts_fallback = _parse_packets(
+            json.loads(full_res.stdout.decode("utf-8", errors="replace")).get("packets", [])
+        )
+        if not full_pkts:
             raise ValueError("No video timestamps or duration")
+        first = full_pkts[0][0] * tb
+        end = max(pts * tb + (duration * tb if duration else fallback) for pts, duration in full_pkts)
+        duration_sec = float(end - first)
+        if duration_sec <= 0:
+            raise ValueError("No valid video duration")
         timeline = {
-            "first_pts": 0,
+            "first_pts": full_pkts[0][0],
             "time_base": str(tb),
-            "first_pts_seconds": 0.0,
-            "duration_seconds": fmt_duration,
-            "packet_count": 0,
-            "gaps_warning": [],
+            "first_pts_seconds": float(first),
+            "duration_seconds": duration_sec,
+            "packet_count": len(full_pkts),
         }
+        if used_dts_fallback:
+            timeline["used_dts_fallback"] = True
 
     # Sample one mid-film frame for long videos to catch mid-stream SAR/DAR changes (e.g. 4:3 bars -> 16:9 DVD)
     effective_sar = str(stream.get("sample_aspect_ratio") or "1:1").strip()
@@ -288,7 +331,6 @@ def resilient_color_policy(
         raise ValueError("Color metadata is missing and assume_bt709 is disabled")
 
     input_range = properties["color_range"] if properties["color_range"] in {"tv", "pc"} else "tv"
-    # Use safe scale->rgb24 when colorspace filter might reject odd legacy tags like bt470bg/smpte170m
     non_bt709 = any(
         properties[k] not in (None, "unknown", "unspecified", "bt709")
         for k in ("color_space", "color_transfer", "color_primaries")
@@ -388,41 +430,21 @@ def _extract_single_frame(
     pre_vf: str = "",
     post_scale: Optional[str] = None,
 ) -> tuple[Image.Image, int, Fraction]:
-    """Extract one frame with original extract.py exact -copyts/select fallback + broken-DTS fallback."""
+    """Extract one frame with exact -copyts/select fallback + broken-DTS fallback."""
     ffmpeg, _ = resolver.require_ffmpeg()
     env = resolver.subprocess_env()
     scale = post_scale if post_scale is not None else (f",scale=w='min(iw,{max_width})':h=-2" if max_width else "")
 
-    # Attempt 1: fast seek with -copyts (strict 0.1s accuracy as in original extract.py)
+    # Attempt 1: fast seek with -copyts (0.1s accuracy)
     try:
         res = _run_cmd(
             [
-                str(ffmpeg),
-                "-hide_banner",
-                "-nostdin",
-                "-loglevel",
-                "info",
-                "-copyts",
-                "-ss",
-                f"{max(0.0, position):.6f}",
-                "-i",
-                str(path),
-                "-map",
-                "0:v:0",
-                "-an",
-                "-sn",
-                "-dn",
-                "-vf",
-                f"{pre_vf}showinfo," + vf + scale,
-                "-frames:v",
-                "1",
-                "-fps_mode",
-                "passthrough",
-                "-f",
-                "image2pipe",
-                "-c:v",
-                "png",
-                "-",
+                str(ffmpeg), "-hide_banner", "-nostdin", "-loglevel", "info",
+                "-copyts", "-ss", f"{max(0.0, position):.6f}", "-i", str(path),
+                "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-vf", f"{pre_vf}showinfo," + vf + scale,
+                "-frames:v", "1", "-fps_mode", "passthrough",
+                "-f", "image2pipe", "-c:v", "png", "-",
             ],
             env=env,
             timeout=120,
@@ -433,34 +455,16 @@ def _extract_single_frame(
     except Exception:
         pass
 
-    # Attempt 2: original extract.py exact PTS select fallback with -copyts
+    # Attempt 2: exact PTS select fallback with -copyts
     try:
         res = _run_cmd(
             [
-                str(ffmpeg),
-                "-hide_banner",
-                "-nostdin",
-                "-loglevel",
-                "info",
-                "-copyts",
-                "-i",
-                str(path),
-                "-map",
-                "0:v:0",
-                "-an",
-                "-sn",
-                "-dn",
-                "-vf",
-                f"{pre_vf}select='gte(t,{origin + max(0.0, position):.6f})',showinfo," + vf + scale,
-                "-frames:v",
-                "1",
-                "-fps_mode",
-                "passthrough",
-                "-f",
-                "image2pipe",
-                "-c:v",
-                "png",
-                "-",
+                str(ffmpeg), "-hide_banner", "-nostdin", "-loglevel", "info",
+                "-copyts", "-i", str(path),
+                "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-vf", f"{pre_vf}select='gte(t,{origin + max(0.0, position):.6f})',showinfo," + vf + scale,
+                "-frames:v", "1", "-fps_mode", "passthrough",
+                "-f", "image2pipe", "-c:v", "png", "-",
             ],
             env=env,
             timeout=180,
@@ -475,29 +479,11 @@ def _extract_single_frame(
     try:
         res = _run_cmd(
             [
-                str(ffmpeg),
-                "-hide_banner",
-                "-nostdin",
-                "-loglevel",
-                "info",
-                "-ss",
-                f"{max(0.0, position):.6f}",
-                "-i",
-                str(path),
-                "-map",
-                "0:v:0",
-                "-an",
-                "-sn",
-                "-dn",
-                "-vf",
-                f"{pre_vf}showinfo," + vf + scale,
-                "-frames:v",
-                "1",
-                "-f",
-                "image2pipe",
-                "-c:v",
-                "png",
-                "-",
+                str(ffmpeg), "-hide_banner", "-nostdin", "-loglevel", "info",
+                "-ss", f"{max(0.0, position):.6f}", "-i", str(path),
+                "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-vf", f"{pre_vf}showinfo," + vf + scale,
+                "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-",
             ],
             env=env,
             timeout=120,
@@ -510,32 +496,14 @@ def _extract_single_frame(
     except Exception:
         pass
 
-    # Attempt 4: plain RGB24 fallback (in case colorspace filter rejects unusual pixel format)
+    # Attempt 4: plain RGB24 fallback
     res = _run_cmd(
         [
-            str(ffmpeg),
-            "-hide_banner",
-            "-nostdin",
-            "-loglevel",
-            "info",
-            "-ss",
-            f"{max(0.0, position):.6f}",
-            "-i",
-            str(path),
-            "-map",
-            "0:v:0",
-            "-an",
-            "-sn",
-            "-dn",
-            "-vf",
-            f"{pre_vf}format=rgb24" + scale,
-            "-frames:v",
-            "1",
-            "-f",
-            "image2pipe",
-            "-c:v",
-            "png",
-            "-",
+            str(ffmpeg), "-hide_banner", "-nostdin", "-loglevel", "info",
+            "-ss", f"{max(0.0, position):.6f}", "-i", str(path),
+            "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-vf", f"{pre_vf}format=rgb24" + scale,
+            "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-",
         ],
         env=env,
         timeout=120,
@@ -556,7 +524,7 @@ def _batch_frames(
     pre_vf: str = "",
     post_scale: Optional[str] = None,
 ) -> dict[float, tuple[Path, int, Fraction]]:
-    """Decode contiguous interval once; returns mapping position -> (png_path, pts, tb)."""
+    """Decode contiguous interval once inside temporary _batch/; returns position -> (png_path, pts, tb)."""
     ffmpeg, _ = resolver.require_ffmpeg()
     env = resolver.subprocess_env()
     folder = output / "_batch"
@@ -580,34 +548,14 @@ def _batch_frames(
 
     result = _run_cmd(
         [
-            str(ffmpeg),
-            "-hide_banner",
-            "-nostdin",
-            "-loglevel",
-            "info",
-            "-copyts",
-            "-ss",
-            str(start),
-            "-t",
-            str(span),
-            "-i",
-            str(path),
-            "-map",
-            "0:v:0",
-            "-an",
-            "-sn",
-            "-dn",
-            "-vf",
-            f"{pre_vf}select='{expression}',showinfo," + vf + scale,
-            "-fps_mode",
-            "passthrough",
-            "-c:v",
-            "png",
-            str(folder / "%06d.png"),
+            str(ffmpeg), "-hide_banner", "-nostdin", "-loglevel", "info",
+            "-copyts", "-ss", str(start), "-t", str(span), "-i", str(path),
+            "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-vf", f"{pre_vf}select='{expression}',showinfo," + vf + scale,
+            "-fps_mode", "passthrough", "-c:v", "png", str(folder / "%06d.png"),
         ],
         env=env,
     )
-    (output / "batch-decode.log").write_bytes(result.stderr)
     pts, tb = _timestamps(result.stderr)
     images = sorted(p for p in folder.glob("*.png") if not p.name.startswith("."))
     if not images or tb is None or len(images) != len(pts):
@@ -675,7 +623,7 @@ def _timecode(seconds: float) -> str:
 
 
 def _contact_sheet(output: Path, records: list[dict[str, Any]], assumption: bool) -> list[str]:
-    selected = [r for r in records if r["selected_by_sharpness"]]
+    selected = [r for r in records if r.get("selected_by_sharpness")]
     fonts = [
         "C:/Windows/Fonts/arial.ttf",
         "/System/Library/Fonts/Supplemental/Arial.ttf",
@@ -687,19 +635,21 @@ def _contact_sheet(output: Path, records: list[dict[str, Any]], assumption: bool
         group = selected[offset : offset + 24]
         sheet = Image.new("RGB", (1280, 70 + math.ceil(len(group) / 4) * 220), "#15171b")
         draw = ImageDraw.Draw(sheet)
-        title = "Кадры-кандидаты - редакторский отбор не выполнен"
-        draw.text((14, 10), title, font=font, fill="white")
+        draw.text((14, 10), "Кадры-кандидаты - редакторский отбор не выполнен", font=font, fill="white")
         draw.text(
             (14, 35),
             "Цвет: предположение BT.709 SDR; требует проверки"
             if assumption
-            else "Цветовой тракт: BT.709 → sRGB; требуется визуальная проверка",
+            else "Цветовой тракт: BT.709 -> sRGB; требуется визуальная проверка",
             font=font,
             fill="#e7c56d",
         )
         for i, item in enumerate(group):
             x, y = (i % 4) * 320, (i // 4) * 220 + 70
-            with Image.open(output / item["image"]) as im:
+            img_path = output / item["image"]
+            if not img_path.is_file():
+                continue
+            with Image.open(img_path) as im:
                 im.thumbnail((312, 176), Image.Resampling.LANCZOS)
                 sheet.paste(im, (x + (320 - im.width) // 2, y + (176 - im.height) // 2))
             draw.text((x + 7, y + 182), item["timecode"] + "  " + item["id"], font=font, fill="white")
@@ -707,6 +657,27 @@ def _contact_sheet(output: Path, records: list[dict[str, Any]], assumption: bool
         sheet.save(output / name, quality=92, icc_profile=SRGB)
         pages.append(name)
     return pages
+
+
+def _write_editorial_csv(path: Path, records: list[dict[str, Any]]) -> None:
+    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["id", "image", "timecode", "source_pts", "time_base", "selected", "status", "description_ru", "tags_ru", "flags"])
+        for r in records:
+            writer.writerow(
+                [
+                    r["id"],
+                    r["image"],
+                    r["timecode"],
+                    r["source_pts"],
+                    r["source_time_base"],
+                    r["selected_by_sharpness"],
+                    "pending",
+                    "",
+                    "",
+                    ",".join((r.get("analysis") or {}).get("flags") or []),
+                ]
+            )
 
 
 def _extract_chunk(
@@ -747,7 +718,6 @@ def _extract_chunk(
     try:
         batch_map = _batch_frames(path, positions, vf, max_width, origin, output, resolver, pre_vf=pre_vf, post_scale=post_scale)
     except Exception:
-        # Clean partial batch folder and fall back seamlessly to per-frame resilient decode
         shutil.rmtree(output / "_batch", ignore_errors=True)
         batch_map = None
 
@@ -775,7 +745,8 @@ def _extract_chunk(
                         )
                     except Exception:
                         continue
-                    actual = min(requested, hi)
+                    decoded_sec = float(pts * tb) - origin
+                    actual = decoded_sec if (lo - 1.0 <= decoded_sec <= hi + 1.0) else max(lo, min(hi, requested))
                 if pts in seen or actual >= hi + 1e-6:
                     continue
                 seen.add(pts)
@@ -826,11 +797,9 @@ def _extract_chunk(
     if not records:
         raise RuntimeError("Не удалось извлечь ни одного кадра из фрагмента")
 
-    pages = _contact_sheet(
-        output,
-        records,
-        color["interpretation"] in ("bt709_sdr_assumption", "legacy_sdr_to_srgb_assumption", "bt601_sd_to_srgb_assumption"),
-    )
+    if (output / "_batch").exists():
+        shutil.rmtree(output / "_batch", ignore_errors=True)
+
     result = {
         "source_path": str(path),
         "source_sha256": verified_digest,
@@ -845,30 +814,200 @@ def _extract_chunk(
         },
         "detected_plan_boundaries_seconds": boundaries,
         "frames": records,
-        "contact_sheets": pages,
     }
     write_json(output / "catalog.json", result)
-    if (output / "_batch").exists():
-        shutil.rmtree(output / "_batch", ignore_errors=True)
-    with (output / "editorial.csv").open("w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["id", "image", "timecode", "source_pts", "time_base", "selected", "status", "description_ru", "tags_ru", "flags"])
-        for r in records:
-            writer.writerow(
-                [
-                    r["id"],
-                    r["image"],
-                    r["timecode"],
-                    r["source_pts"],
-                    r["source_time_base"],
-                    r["selected_by_sharpness"],
-                    "pending",
-                    "",
-                    "",
-                    ",".join(r["analysis"]["flags"]),
-                ]
-            )
     return result
+
+
+def _merge_chunks_flat(
+    chunks_parent: Path,
+    output_dir: Path,
+    generate_contact_sheets: bool = False,
+) -> dict[str, Any]:
+    """Flatten `chunk-XXX/frames/*.webp` from chunks_parent directly into output_dir with global plan IDs."""
+    chunk_dirs = sorted(
+        (p for p in chunks_parent.iterdir() if p.is_dir() and _CHUNK_DIR_RE.match(p.name) and (p / "catalog.json").is_file()),
+        key=lambda p: p.name,
+    )
+    if not chunk_dirs:
+        raise RuntimeError(f"В папке {chunks_parent} не найдены завершённые чанки с catalog.json")
+
+    loaded_chunks: list[tuple[Path, dict[str, Any]]] = []
+    expected_total = 0
+    for cdir in chunk_dirs:
+        cat = json.loads((cdir / "catalog.json").read_text(encoding="utf-8"))
+        frames = cat.get("frames") or []
+        for f in frames:
+            src = cdir / str(f.get("image") or "")
+            if not src.is_file():
+                raise RuntimeError(f"Отсутствует кадр при сборке плоской папки: {src}")
+        expected_total += len(frames)
+        loaded_chunks.append((cdir, cat))
+
+    if expected_total == 0:
+        raise RuntimeError("В чанках нет ни одного кадра для объединения")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    global_plan = 0
+    all_records: list[dict[str, Any]] = []
+    all_boundaries: list[float] = []
+    moved_paths: list[Path] = []
+    first_cat = loaded_chunks[0][1]
+
+    for cdir, cat in loaded_chunks:
+        chunk_plan_map: dict[str, int] = {}
+        chunk_id_map: dict[str, str] = {}
+        frames = cat.get("frames") or []
+
+        # Pass 1: assign continuous global plan IDs preserving frame groupings
+        for f in frames:
+            old_id = str(f.get("id") or "")
+            m = _PLAN_ID_RE.match(old_id)
+            if m:
+                local_plan = m.group(1)
+                suffix = m.group(2)
+                if local_plan not in chunk_plan_map:
+                    global_plan += 1
+                    chunk_plan_map[local_plan] = global_plan
+                new_id = f"p{chunk_plan_map[local_plan]:04d}{suffix}"
+            else:
+                global_plan += 1
+                new_id = f"p{global_plan:04d}w01c1"
+            chunk_id_map[old_id] = new_id
+
+        # Pass 2: move .webp files directly into output_dir
+        for f in frames:
+            old_id = str(f.get("id") or "")
+            new_id = chunk_id_map[old_id]
+            new_image = f"{new_id}.webp"
+            src = cdir / str(f.get("image") or "")
+            dst = output_dir / new_image
+            if dst.exists() and src.resolve() != dst.resolve():
+                # Extremely unlikely collision safeguard
+                global_plan += 1
+                new_id = f"p{global_plan:04d}w01c1"
+                new_image = f"{new_id}.webp"
+                dst = output_dir / new_image
+            if src.resolve() != dst.resolve():
+                shutil.move(str(src), str(dst))
+            moved_paths.append(dst)
+
+            rec = dict(f)
+            rec["id"] = new_id
+            rec["image"] = new_image
+            rec["chunk_id"] = cdir.name
+            rec["possible_duplicates"] = [chunk_id_map.get(str(d), str(d)) for d in (f.get("possible_duplicates") or [])]
+            all_records.append(rec)
+
+        for b in cat.get("detected_plan_boundaries_seconds") or []:
+            if not all_boundaries or abs(float(b) - all_boundaries[-1]) > 1e-4:
+                all_boundaries.append(float(b))
+
+    if len(moved_paths) != expected_total or not all(p.is_file() for p in moved_paths):
+        raise RuntimeError(f"Ошибка проверки переноса кадров: {len(moved_paths)} / {expected_total}")
+
+    color_info = first_cat.get("color_pipeline") or {}
+    pages: list[str] = []
+    if generate_contact_sheets:
+        assumption = color_info.get("interpretation") in (
+            "bt709_sdr_assumption",
+            "legacy_sdr_to_srgb_assumption",
+            "bt601_sd_to_srgb_assumption",
+        )
+        pages = _contact_sheet(output_dir, all_records, assumption)
+
+    unified = {
+        "status": "completed",
+        "layout": "flat",
+        "source_path": first_cat.get("source_path", ""),
+        "source_sha256": first_cat.get("source_sha256", ""),
+        "source_metadata": first_cat.get("source_metadata", {}),
+        "color_pipeline": color_info,
+        "parameters": first_cat.get("parameters", {}),
+        "detected_plan_boundaries_seconds": all_boundaries,
+        "frame_count": len(all_records),
+        "chunk_count": len(loaded_chunks),
+        "contact_sheets": pages,
+        "frames": all_records,
+    }
+    write_json(output_dir / "catalog.json", unified)
+    _write_editorial_csv(output_dir / "editorial.csv", all_records)
+    return unified
+
+
+def flatten_legacy_stills_dir(film_dir: Path, keep_contact_sheets: bool = False) -> dict[str, Any]:
+    """Losslessly convert a legacy chunked Disk 3 folder into a clean flat .webp folder."""
+    film_dir = Path(film_dir)
+    if not film_dir.is_dir():
+        return {"path": str(film_dir), "flattened": False, "reason": "not_found"}
+
+    has_chunks = any(p.is_dir() and _CHUNK_DIR_RE.match(p.name) for p in film_dir.iterdir())
+    if not has_chunks and (film_dir / "catalog.json").is_file():
+        try:
+            cat = json.loads((film_dir / "catalog.json").read_text(encoding="utf-8"))
+            return {
+                "path": str(film_dir),
+                "name": film_dir.name,
+                "flattened": False,
+                "already_flat": True,
+                "frames": int(cat.get("frame_count") or len(cat.get("frames") or [])),
+            }
+        except (OSError, ValueError):
+            pass
+
+    if not is_legacy_chunked_disk3(film_dir):
+        return {"path": str(film_dir), "name": film_dir.name, "flattened": False, "reason": "not_legacy"}
+
+    unified = _merge_chunks_flat(film_dir, film_dir, generate_contact_sheets=keep_contact_sheets)
+
+    # Safe cleanup only AFTER unified catalog.json, editorial.csv, and all .webp files are verified in film_dir
+    for child in list(film_dir.iterdir()):
+        if child.is_dir() and (child.name.startswith("chunk-") or child.name == ".work"):
+            shutil.rmtree(child, ignore_errors=True)
+    (film_dir / "job.json").unlink(missing_ok=True)
+    (film_dir / "batch-decode.log").unlink(missing_ok=True)
+
+    return {
+        "path": str(film_dir),
+        "name": film_dir.name,
+        "flattened": True,
+        "frames": unified["frame_count"],
+        "chunks_removed": unified["chunk_count"],
+    }
+
+
+def flatten_all_disk3_dirs(disk3_root: Path, keep_contact_sheets: bool = False) -> dict[str, Any]:
+    """Scan Disk 3 root and flatten every legacy chunked film folder."""
+    disk3_root = Path(disk3_root)
+    if not disk3_root.is_dir():
+        return {"ok": True, "root": str(disk3_root), "flattened": 0, "already_flat": 0, "errors": [], "items": []}
+
+    items: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    flattened_cnt = 0
+    already_flat_cnt = 0
+
+    for child in sorted(disk3_root.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        try:
+            res = flatten_legacy_stills_dir(child, keep_contact_sheets=keep_contact_sheets)
+            items.append(res)
+            if res.get("flattened"):
+                flattened_cnt += 1
+            elif res.get("already_flat"):
+                already_flat_cnt += 1
+        except Exception as exc:
+            errors.append({"name": child.name, "error": str(exc)})
+
+    return {
+        "ok": len(errors) == 0,
+        "root": str(disk3_root),
+        "flattened": flattened_cnt,
+        "already_flat": already_flat_cnt,
+        "errors": errors,
+        "items": items,
+    }
 
 
 def extract_stills_to_disk3(
@@ -885,55 +1024,74 @@ def extract_stills_to_disk3(
     progress_cb: ProgressCb = None,
     cancel_event: Optional[threading.Event] = None,
     only_sharpest: bool = False,
+    generate_contact_sheets: bool = False,
 ) -> dict[str, Any]:
-    """Process a source video into resumable Kadroteka-compatible chunks on Disk 3."""
+    """Extract high-res lossless .webp stills directly into `{output_dir}/p0001w01c1.webp`."""
     source = Path(source).resolve()
     output_dir = Path(output_dir).resolve()
     if not math.isfinite(chunk_seconds) or not 1 <= chunk_seconds <= 600:
         raise ValueError("Chunk duration must be 1-600 seconds")
 
-    digest = hashlib.sha256()
-    with source.open("rb") as handle:
-        for block in iter(lambda: handle.read(4 * 1024 * 1024), b""):
-            digest.update(block)
-    sha256_hex = digest.hexdigest()
+    fingerprint = compute_fast_media_fingerprint(source)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Already finalized flat folder with same source fingerprint -> instant return
+    flat_catalog = output_dir / "catalog.json"
+    if flat_catalog.is_file() and not any(output_dir.glob("chunk-*")):
+        try:
+            saved_flat = json.loads(flat_catalog.read_text(encoding="utf-8"))
+            if (
+                saved_flat.get("source_sha256") == fingerprint
+                and saved_flat.get("status") in ("completed", "awaiting_visual_review")
+                and (saved_flat.get("frames") or [])
+            ):
+                if progress_cb:
+                    progress_cb(100.0, "Стиллы уже готовы (дедуп)")
+                return saved_flat
+        except (OSError, ValueError):
+            pass
+
+    # 2. Legacy chunked folder -> flatten cleanly if completed
+    if is_legacy_chunked_disk3(output_dir) and (output_dir / "job.json").is_file():
+        try:
+            legacy_job = json.loads((output_dir / "job.json").read_text(encoding="utf-8"))
+            if legacy_job.get("status") == "awaiting_visual_review":
+                flatten_legacy_stills_dir(output_dir, keep_contact_sheets=generate_contact_sheets)
+                if flat_catalog.is_file():
+                    if progress_cb:
+                        progress_cb(100.0, "Стиллы собраны в плоскую папку")
+                    return json.loads(flat_catalog.read_text(encoding="utf-8"))
+        except Exception:
+            pass
 
     identity = {
         "source": str(source),
-        "sha256": sha256_hex,
+        "sha256": fingerprint,
         "chunk_seconds": chunk_seconds,
         "assume_bt709": assume_bt709,
         "max_width": max_width,
         "threshold": threshold,
         "start": start,
         "duration": duration,
+        "only_sharpest": bool(only_sharpest),
     }
-    if only_sharpest:
-        identity["only_sharpest"] = True
-    output_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint = output_dir / "job.json"
 
-    metadata = None
-    job: dict[str, Any]
+    work_dir = output_dir / ".work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint = work_dir / "job.json"
+
+    job: dict[str, Any] = {}
     if checkpoint.exists():
         try:
             saved_job = json.loads(checkpoint.read_text(encoding="utf-8"))
+            if saved_job.get("identity") == identity:
+                job = saved_job
+            else:
+                shutil.rmtree(work_dir, ignore_errors=True)
+                work_dir.mkdir(parents=True, exist_ok=True)
         except ValueError:
-            saved_job = {}
-        if saved_job.get("identity") == identity:
-            job = saved_job
-        elif saved_job.get("identity", {}).get("sha256") == sha256_hex and saved_job.get("status") == "awaiting_visual_review":
-            if progress_cb:
-                progress_cb(100.0, "Стиллы уже готовы (дедуп)")
-            return saved_job
-        else:
-            # New source for same cert folder: archive stale checkpoint and start cleanly
-            shutil.rmtree(output_dir, ignore_errors=True)
-            output_dir.mkdir(parents=True, exist_ok=True)
-            saved_job = {}
-            job = {}
-    else:
-        job = {}
+            shutil.rmtree(work_dir, ignore_errors=True)
+            work_dir.mkdir(parents=True, exist_ok=True)
 
     if not job:
         metadata = probe_for_stills(source, resolver)
@@ -951,7 +1109,6 @@ def extract_stills_to_disk3(
             "start": start,
             "duration": length,
             "chunks": [],
-            "editorial_review": "pending",
         }
         for index in range(math.ceil(length / chunk_seconds)):
             offset = index * chunk_seconds
@@ -966,41 +1123,38 @@ def extract_stills_to_disk3(
         write_json(checkpoint, job)
 
     total_chunks = max(1, len(job["chunks"]))
-    total_frames = 0
     for idx, chunk in enumerate(job["chunks"]):
         if cancel_event and cancel_event.is_set():
             job["status"] = "interrupted"
             write_json(checkpoint, job)
             raise InterruptedError("Извлечение стиллов остановлено пользователем")
 
-        folder = output_dir / chunk["id"]
+        folder = work_dir / chunk["id"]
         catalog = folder / "catalog.json"
         if catalog.exists():
             try:
                 saved = json.loads(catalog.read_text(encoding="utf-8"))
                 if (
-                    saved.get("source_sha256") == sha256_hex
+                    saved.get("source_sha256") == fingerprint
                     and all((folder / f["image"]).is_file() for f in saved.get("frames", []))
-                    and all((folder / name).is_file() for name in saved.get("contact_sheets", []))
                 ):
-                    chunk.update(status="extracted", candidates=len(saved["frames"]), contact_sheets=saved["contact_sheets"])
+                    chunk.update(status="extracted", candidates=len(saved["frames"]))
                     chunk.pop("error", None)
-                    total_frames += len(saved["frames"])
                     write_json(checkpoint, job)
                     if progress_cb:
-                        progress_cb(((idx + 1) / total_chunks) * 100.0, f"Чанк {idx + 1}/{total_chunks} готов (кеш)")
+                        progress_cb(((idx + 1) / total_chunks) * 95.0, f"Чанк {idx + 1}/{total_chunks} готов (кеш)")
                     continue
             except Exception:
                 pass
-            folder.rename(output_dir / (chunk["id"] + f"-interrupted-{time.time_ns()}"))
+            shutil.rmtree(folder, ignore_errors=True)
         elif folder.exists():
-            folder.rename(output_dir / (chunk["id"] + f"-interrupted-{time.time_ns()}"))
+            shutil.rmtree(folder, ignore_errors=True)
 
         chunk["status"] = "extracting"
         job["status"] = "extracting"
         write_json(checkpoint, job)
         if progress_cb:
-            progress_cb((idx / total_chunks) * 95.0, f"Нарезка стиллов: чанк {idx + 1}/{total_chunks}...")
+            progress_cb((idx / total_chunks) * 92.0, f"Нарезка стиллов: этап {idx + 1}/{total_chunks}...")
 
         try:
             result = _extract_chunk(
@@ -1015,7 +1169,7 @@ def extract_stills_to_disk3(
                 tonemap_hdr=tonemap_hdr,
                 max_window=30.0,
                 verified_metadata=job["source_metadata"],
-                verified_digest=sha256_hex,
+                verified_digest=fingerprint,
                 cancel_event=cancel_event,
                 only_sharpest=only_sharpest,
             )
@@ -1026,15 +1180,24 @@ def extract_stills_to_disk3(
             write_json(checkpoint, job)
             raise
 
-        chunk.update(status="extracted", candidates=len(result["frames"]), contact_sheets=result["contact_sheets"])
+        chunk.update(status="extracted", candidates=len(result["frames"]))
         chunk.pop("error", None)
-        total_frames += len(result["frames"])
         write_json(checkpoint, job)
         if progress_cb:
-            progress_cb(((idx + 1) / total_chunks) * 98.0, f"Чанк {idx + 1}/{total_chunks}: {len(result['frames'])} кадров")
+            progress_cb(((idx + 1) / total_chunks) * 95.0, f"Этап {idx + 1}/{total_chunks}: {len(result['frames'])} кадров")
 
-    job["status"] = "awaiting_visual_review"
-    write_json(checkpoint, job)
+    # Flatten all staged chunk frames directly into output_dir with continuous global plan IDs
     if progress_cb:
-        progress_cb(100.0, f"Готово: {total_frames} кадров ({total_chunks} чанков)")
-    return job
+        progress_cb(97.0, "Сохранение готового набора кадров...")
+    unified = _merge_chunks_flat(work_dir, output_dir, generate_contact_sheets=generate_contact_sheets)
+    shutil.rmtree(work_dir, ignore_errors=True)
+    # Remove any stray legacy chunk-* dirs if replacing an old run
+    for child in list(output_dir.iterdir()):
+        if child.is_dir() and child.name.startswith("chunk-"):
+            shutil.rmtree(child, ignore_errors=True)
+    (output_dir / "job.json").unlink(missing_ok=True)
+    (output_dir / "batch-decode.log").unlink(missing_ok=True)
+
+    if progress_cb:
+        progress_cb(100.0, f"Готово: {unified['frame_count']} стиллов")
+    return unified

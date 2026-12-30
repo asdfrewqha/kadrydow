@@ -1,8 +1,10 @@
 """External IP / VPN activity check using the OS default network stack (trust_env=True)."""
 from __future__ import annotations
 
+import asyncio
 import re
 import subprocess
+from pathlib import Path
 from typing import Optional
 
 import httpx
@@ -32,17 +34,30 @@ def detect_tunnel_interfaces() -> list[str]:
                 if name and TUNNEL_PATTERNS.search(name):
                     found.add(name)
         else:
-            proc = subprocess.run(
-                ["ifconfig"],
-                capture_output=True,
-                text=True,
-                timeout=4,
-            )
-            for line in proc.stdout.splitlines():
-                if not line.startswith((" ", "\t")) and ":" in line:
-                    iface = line.split(":", 1)[0].strip()
-                    if TUNNEL_PATTERNS.search(iface):
-                        found.add(iface)
+            sys_net = Path("/sys/class/net")
+            if sys_net.is_dir():
+                for item in sys_net.iterdir():
+                    name = item.name.strip()
+                    if not name or not TUNNEL_PATTERNS.search(name):
+                        continue
+                    try:
+                        oper = (item / "operstate").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                        if oper in ("up", "unknown"):
+                            found.add(name)
+                    except OSError:
+                        found.add(name)
+            else:
+                proc = subprocess.run(
+                    ["ifconfig"],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                )
+                for line in proc.stdout.splitlines():
+                    if not line.startswith((" ", "\t")) and ":" in line:
+                        iface = line.split(":", 1)[0].strip()
+                        if TUNNEL_PATTERNS.search(iface):
+                            found.add(iface)
     except Exception:
         pass
     return sorted(found)
@@ -87,8 +102,10 @@ async def fetch_external_ip_info() -> dict[str, str]:
 async def check_network_status(settings: Optional[AppSettings] = None) -> NetworkStatus:
     """Return live external IP, tunnel interfaces, and whether VPN guard passes."""
     cfg = settings or AppSettings()
-    tunnels = detect_tunnel_interfaces()
-    info = await fetch_external_ip_info()
+    tunnels, info = await asyncio.gather(
+        asyncio.to_thread(detect_tunnel_interfaces),
+        fetch_external_ip_info(),
+    )
     ip = info.get("ip", "")
     cc = info.get("country_code", "").upper()
     country = info.get("country", "")

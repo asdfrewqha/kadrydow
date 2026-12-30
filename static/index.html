@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>KadroPipeline — Автоматический конвейер фильмов</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2.4.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.5.0" />
 </head>
 <body>
   <header class="topbar">
@@ -70,7 +70,7 @@
         </div>
 
         <div class="disk-row">
-          <label>Диск 3 — Стиллы (структура Кадротеки)</label>
+          <label>Диск 3 — Стиллы (плоская папка .webp + catalog.json)</label>
           <div class="input-group">
             <input type="text" id="disk3Input" placeholder="Выберите папку / том..." />
             <button class="btn btn-secondary" type="button" data-pick="disk3">Обзор...</button>
@@ -83,6 +83,7 @@
           <label class="toggle"><input type="checkbox" id="chkTonemapHdr" /> HDR → SDR (автоматически для совместимости)</label>
           <label class="toggle"><input type="checkbox" id="chkOverwrite" /> Перезаписывать уже готовые файлы (откл. дедуп)</label>
           <label class="toggle"><input type="checkbox" id="chkOnlySharpest" /> Сохранять на Диск 3 только 1 самый резкий кадр на план (без c1/c2/c3 дублей)</label>
+          <label class="toggle"><input type="checkbox" id="chkContactSheets" /> Создавать обзорные листы contact-sheet-*.jpg на Диске 3</label>
           <label class="toggle"><input type="checkbox" id="chkVpnGuard" /> Стоп-кран очереди без активного VPN</label>
         </div>
 
@@ -252,6 +253,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2.4.0"></script>
+  <script src="/static/app.js?v=2.5.0"></script>
 </body>
 </html>

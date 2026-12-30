@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import threading
 from contextlib import asynccontextmanager
@@ -33,6 +34,7 @@ from app.config import (
 from app.csv_parser import parse_csv_bytes, parse_csv_file
 from app.db import PipelineDB
 from app.media.installer import install_all_components
+from app.media.stills_extractor import flatten_all_disk3_dirs
 from app.media.test_dataset import generate_local_test_dataset
 from app.models import (
     BrowserCookieImportRequest,
@@ -213,14 +215,7 @@ def _ingest_single_torrent(
     csv_row = _find_csv_row_for_topic(topic_id, cfg) if topic_id else None
     expected_item_id = csv_row.item_id if csv_row else stem_safe
 
-    matched_task = None
-    for t in db.list_tasks(stage="all", limit=2000):
-        if topic_id and t.source_id == topic_id:
-            matched_task = t
-            break
-        if t.item_id in (expected_item_id, stem_safe) or t.certificate_number in (expected_item_id, stem_safe):
-            matched_task = t
-            break
+    matched_task = db.find_task_for_torrent(topic_id, (expected_item_id, stem_safe))
 
     if matched_task is not None:
         if matched_task.stage in ("failed", "paused", "skipped"):
@@ -265,22 +260,48 @@ def _ingest_single_torrent(
     }
 
 
-def _find_csv_row_for_topic(topic_id: str, settings: Any) -> Optional[ParsedCsvRow]:
-    """Search user + built-in CSV catalogs for a row matching a RuTracker topic_id."""
-    if not topic_id:
-        return None
+_TOPIC_INDEX_LOCK = threading.Lock()
+_TOPIC_INDEX_STAMP: tuple[tuple[str, int, int], ...] = ()
+_TOPIC_INDEX_MAP: dict[str, ParsedCsvRow] = {}
+
+
+def _get_topic_csv_index(settings: Any) -> dict[str, ParsedCsvRow]:
+    """Cached topic_id -> ParsedCsvRow index across user + built-in CSVs (invalidated by file mtime/size)."""
+    global _TOPIC_INDEX_STAMP, _TOPIC_INDEX_MAP
+    files: list[Path] = []
     for base in (USER_CSV_DIR, PRESETS_CSV_DIR):
-        if not base.is_dir():
+        if base.is_dir():
+            files.extend(sorted(base.glob("*.csv")))
+    stamp_parts: list[tuple[str, int, int]] = []
+    for p in files:
+        try:
+            st = p.stat()
+            stamp_parts.append((str(p), st.st_mtime_ns, st.st_size))
+        except OSError:
             continue
-        for csv_path in sorted(base.glob("*.csv")):
+    stamp = tuple(stamp_parts)
+    with _TOPIC_INDEX_LOCK:
+        if stamp == _TOPIC_INDEX_STAMP:
+            return _TOPIC_INDEX_MAP
+        index: dict[str, ParsedCsvRow] = {}
+        for p in files:
             try:
-                _prev, rows = parse_csv_file(csv_path, settings=settings)
+                _prev, rows = parse_csv_file(p, settings=settings)
             except Exception:
                 continue
             for r in rows:
-                if r.source_id == topic_id:
-                    return r
-    return None
+                if r.source_id and r.source_id not in index:
+                    index[r.source_id] = r
+        _TOPIC_INDEX_STAMP = stamp
+        _TOPIC_INDEX_MAP = index
+        return _TOPIC_INDEX_MAP
+
+
+def _find_csv_row_for_topic(topic_id: str, settings: Any) -> Optional[ParsedCsvRow]:
+    """Fast cached lookup of a RuTracker topic_id across user + built-in CSV catalogs."""
+    if not topic_id:
+        return None
+    return _get_topic_csv_index(settings).get(topic_id)
 
 
 def create_app(
@@ -309,7 +330,7 @@ def create_app(
         await worker.pause()
         db.close()
 
-    app = FastAPI(title="KadroPipeline", version="2.4.0", lifespan=lifespan)
+    app = FastAPI(title="KadroPipeline", version="2.5.0", lifespan=lifespan)
     app.state.db = db
     app.state.vault = vault
     app.state.worker = worker
@@ -360,7 +381,17 @@ def create_app(
         await browser_auth.shutdown()
         await worker.pause()
         if not dry_run:
-            threading.Timer(0.25, lambda: os._exit(0)).start()
+            def _graceful_stop() -> None:
+                try:
+                    sig = signal.SIGTERM if os.name != "nt" else signal.SIGINT
+                    os.kill(os.getpid(), sig)
+                except Exception:
+                    os._exit(0)
+
+            threading.Timer(0.2, _graceful_stop).start()
+            fallback = threading.Timer(3.0, lambda: os._exit(0))
+            fallback.daemon = True
+            fallback.start()
         return {"ok": True, "shutting_down": True}
 
     async def _trigger_install_all() -> dict[str, Any]:
@@ -732,6 +763,19 @@ def create_app(
             "skipped": total_skipped,
             "counts": db.task_counts(),
         }
+
+    @app.post("/api/stills/flatten-disk3")
+    async def api_flatten_disk3():
+        cfg = db.get_settings()
+        d3_str = normalize_runtime_path(cfg.disk3_path)
+        if not d3_str:
+            raise HTTPException(status_code=400, detail="Сначала выберите Диск 3 в Шаге 1.")
+        result = await asyncio.to_thread(
+            flatten_all_disk3_dirs,
+            Path(d3_str),
+            cfg.stills_contact_sheets,
+        )
+        return result
 
     @app.post("/api/test-dataset/generate")
     async def api_generate_test_dataset(duration_sec: float = Query(default=6.0, ge=3.0, le=15.0)):
