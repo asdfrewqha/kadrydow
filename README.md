@@ -16,7 +16,8 @@
 Полностью изолированный контейнер со встроенными `Python 3.11`, `FFmpeg`, `aria2c`, `libtorrent` и `yt-dlp`:
 * **Windows:** **`Start_Docker_Windows.bat`** (подключает диски хоста в `/host_drives/c..` — без ручного проброса путей в `.env`).
 * **macOS / Linux:** **`./start_docker_mac_linux.sh`** (подключает `/Volumes` на macOS или `/mnt` + `/media` на Linux).
-* Нативный запуск (`Start_Windows.bat` / `Start_Mac.command`) видит **все** локальные, внешние и сетевые диски системы напрямую.
+* **Готовый образ (GHCR):** при каждом релизе GitHub Actions автоматически публикует **`ghcr.io/asdfrewqha/kadrydow:latest`** (и `:vX.Y.Z`). Для публикации также на **Docker Hub** достаточно добавить секреты `DOCKERHUB_USERNAME` и `DOCKERHUB_TOKEN` в настройках репозитория GitHub.
+* Нативный запуск (`Start_Windows.bat` / `Start_Mac.command`) видит **все** локальные, внешние и сетевые диски системы напрямую, а данные входа синхронизируются между Native и Docker автоматически.
 
 После запуска откроется Web GUI: `http://127.0.0.1:8780`.
 

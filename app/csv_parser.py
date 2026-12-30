@@ -228,11 +228,13 @@ def _extract_source(row: dict[str, str], columns: list[str], schema: str) -> dic
             continue
         if any(tok in cl for tok in ("url", "link", "ссылка")):
             val = _norm(row.get(col))
-            if val.startswith("http") and "kinopoisk.ru" not in val.lower():
+            if (val.startswith("http") or val.lower().startswith("magnet:?")) and "kinopoisk.ru" not in val.lower():
                 prov: ProviderName = "generic"
                 sid = _norm(row.get("ID источника") or row.get("source_id"))
                 vl = val.lower()
-                if "kino.watch" in vl or "kinopub" in vl:
+                if vl.startswith("magnet:?"):
+                    prov = "rutracker"
+                elif "kino.watch" in vl or "kinopub" in vl:
                     prov = "kinopub"
                     if not sid:
                         m = re.search(r"/view/(\d+)", val)

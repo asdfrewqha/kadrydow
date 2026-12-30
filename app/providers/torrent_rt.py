@@ -8,9 +8,10 @@ import shutil
 import subprocess
 import threading
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -34,6 +35,27 @@ CHROME_UA = (
 
 ARIA_PCT_RE = re.compile(r"\((\d{1,3})%\)")
 ARIA_SPD_RE = re.compile(r"DL:([0-9.]+[KMG]?i?B)")
+INFO_HASH_RE = re.compile(r"\b([0-9a-fA-F]{40}|[A-Z2-7]{32})\b")
+MAGNET_RE = re.compile(r"(magnet:\?xt=urn:btih:[^\s\"'<>]+)", re.IGNORECASE)
+RUTRACKER_PUBLIC_API_URL = "https://api.rutracker.cc/v1/get_tor_hash"
+RUTRACKER_MAGNET_TRACKERS = (
+    "http://bt.t-ru.org/ann?magnet",
+    "http://bt2.t-ru.org/ann?magnet",
+    "http://bt3.t-ru.org/ann?magnet",
+    "http://bt4.t-ru.org/ann?magnet",
+    "udp://tracker.opentrackr.org:1337/announce",
+)
+
+
+def build_magnet_uri(info_hash: str, title: str = "") -> str:
+    """Build a standard magnet URI from a 40-hex or 32-base32 info hash with RuTracker trackers."""
+    h = (info_hash or "").strip()
+    parts = [f"magnet:?xt=urn:btih:{h}"]
+    if title:
+        parts.append(f"dn={quote(title[:120])}")
+    for tr in RUTRACKER_MAGNET_TRACKERS:
+        parts.append(f"tr={quote(tr, safe='')}")
+    return "&".join(parts)
 
 
 def _extract_topic_id(task: TaskRecord, required: bool = False) -> str:
@@ -250,19 +272,145 @@ class RuTrackerProvider(DownloadProvider):
         await self.login_with_password(username, password)
         return self._get_session_cookies()
 
+    async def _try_resolve_via_api(self, topic_id: str, title: str = "") -> tuple[Optional[bytes], Optional[str], str]:
+        """Try (A) user-configured Torznab API (Jackett/Prowlarr) and (B) official RuTracker API v1."""
+        creds = self.vault.get("rutracker")
+        torznab_url = str(creds.get("torznab_url") or creds.get("api_url") or "").strip()
+        api_key = str(creds.get("api_token") or "").strip()
+        note = ""
+
+        # Path A: Torznab (Jackett / Prowlarr)
+        if torznab_url and (topic_id or title):
+            query = topic_id or title
+            params: dict[str, str] = {"t": "search", "q": query}
+            if api_key:
+                params["apikey"] = api_key
+            try:
+                async with httpx.AsyncClient(follow_redirects=True, timeout=15.0, trust_env=True) as client:
+                    resp = await client.get(
+                        torznab_url,
+                        params=params,
+                        headers={"Accept": "application/rss+xml, application/xml, text/xml", "User-Agent": self._user_agent()},
+                    )
+                    if resp.status_code == 200 and "<item" in resp.text:
+                        root = ET.fromstring(resp.text)
+                        for item_el in root.findall(".//item"):
+                            magnet_url = ""
+                            info_hash = ""
+                            enc_el = item_el.find("enclosure")
+                            enc_url = enc_el.attrib.get("url", "") if enc_el is not None else ""
+                            for attr in item_el.findall("{http://torznab.com/schemas/2015/feed}attr"):
+                                aname = (attr.attrib.get("name") or "").lower()
+                                aval = (attr.attrib.get("value") or "").strip()
+                                if aname == "magneturl" and aval.lower().startswith("magnet:?"):
+                                    magnet_url = aval
+                                elif aname == "infohash" and INFO_HASH_RE.fullmatch(aval):
+                                    info_hash = aval
+                            if enc_url.lower().startswith("magnet:?"):
+                                return None, enc_url, "torznab_magnet"
+                            if enc_url.startswith("http"):
+                                tr_resp = await client.get(enc_url)
+                                if tr_resp.status_code == 200 and tr_resp.content.startswith(b"d"):
+                                    return tr_resp.content, None, "torznab_torrent"
+                            if magnet_url:
+                                return None, magnet_url, "torznab_magnet"
+                            if info_hash:
+                                return None, build_magnet_uri(info_hash, title), "torznab_hash"
+            except Exception as exc:
+                note = f"Torznab API недоступен: {exc}"
+
+        # Path B: Official RuTracker Public API v1 (returns info_hash -> magnet)
+        if topic_id and topic_id.isdigit():
+            try:
+                async with httpx.AsyncClient(follow_redirects=True, timeout=5.0, trust_env=True) as client:
+                    resp = await client.get(
+                        RUTRACKER_PUBLIC_API_URL,
+                        params={"by": "topic_id", "val": topic_id},
+                        headers={"User-Agent": "KadroPipeline/2.6"},
+                    )
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                        err_text = str((payload.get("error") or {}).get("text") or "")
+                        if err_text:
+                            if "disabled" in err_text.lower():
+                                note = "публичный API RuTracker (api.rutracker.cc) временно отключён трекером"
+                            else:
+                                note = f"публичный API RuTracker вернул: {err_text}"
+                        result = payload.get("result") or {}
+                        raw_hash = result.get(str(topic_id))
+                        if isinstance(raw_hash, str) and INFO_HASH_RE.fullmatch(raw_hash.strip()):
+                            return None, build_magnet_uri(raw_hash.strip(), title), "official_api"
+            except Exception:
+                if not note:
+                    note = "публичный API RuTracker (api.rutracker.cc) недоступен"
+
+        return None, None, note
+
+    async def _try_extract_magnet_from_viewtopic(self, topic_id: str, cookies: dict[str, str]) -> Optional[str]:
+        if not topic_id or not cookies:
+            return None
+        base = self.settings.rutracker_base_url.rstrip("/")
+        url = f"{base}/forum/viewtopic.php?t={topic_id}"
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=15.0, trust_env=True, cookies=cookies) as client:
+                resp = await client.get(url, headers={"User-Agent": self._user_agent()})
+                if resp.status_code == 200 and not _is_cloudflare_challenge(resp):
+                    m = MAGNET_RE.search(resp.text)
+                    if m:
+                        return m.group(1).replace("&amp;", "&")
+        except Exception:
+            pass
+        return None
+
     async def resolve(self, task: TaskRecord) -> list[ResolvedMediaItem]:
         topic_id = _extract_topic_id(task, required=False)
 
+        # 0. Direct magnet URI inside CSV
+        if (task.source_url or "").strip().lower().startswith("magnet:?"):
+            return [
+                ResolvedMediaItem(
+                    item_id=task.item_id,
+                    title=task.title,
+                    season=task.season,
+                    episode=task.episode,
+                    download_url=task.source_url.strip(),
+                    ext=".mkv",
+                    meta={"topic_id": topic_id, "is_magnet": True},
+                )
+            ]
+
         # 1. Local .torrent file pickup (no HTTP request needed!)
+        data: Optional[bytes] = None
+        api_note = ""
         local_torrent = self._find_local_torrent(task, topic_id)
         if local_torrent is not None:
             data = local_torrent.read_bytes()
-        elif not topic_id:
+        else:
+            # 2. Try Torznab API (Jackett/Prowlarr) & official RuTracker public API v1
+            api_torrent, api_magnet, api_note = await self._try_resolve_via_api(topic_id, task.title)
+            if api_torrent is not None:
+                data = api_torrent
+            elif api_magnet is not None:
+                return [
+                    ResolvedMediaItem(
+                        item_id=task.item_id,
+                        title=task.title,
+                        season=task.season,
+                        episode=task.episode,
+                        download_url=api_magnet,
+                        ext=".mkv",
+                        meta={"topic_id": topic_id, "is_magnet": True, "source": api_note},
+                    )
+                ]
+
+        if data is None and not topic_id:
             raise ProviderError(
                 "Не удалось определить ID раздачи RuTracker и локальный .torrent не найден",
                 retryable=False,
             )
-        else:
+
+        if data is None:
+            note_suffix = f" ({api_note})" if api_note else ""
             cookies = await self._login_if_needed()
             base = self.settings.rutracker_base_url.rstrip("/")
             dl_url = f"{base}/forum/dl.php?t={topic_id}"
@@ -284,9 +432,9 @@ class RuTrackerProvider(DownloadProvider):
             resp = await _fetch_torrent(cookies)
             if _is_cloudflare_challenge(resp):
                 raise ProviderAuthError(
-                    "Cloudflare заблокировал автоматическое скачивание .torrent (403 Challenge). "
-                    "Откройте «Настроить» → «🌐 1. Открыть окно входа» для обновления сессии в браузере, "
-                    "либо загрузите файлы [rutracker.org].t*.torrent кнопкой «🧲 Загрузить .torrent»."
+                    f"Cloudflare заблокировал автоматическое скачивание .torrent (403 Challenge){note_suffix}. "
+                    "Откройте «Настроить» → «🌐 1. Открыть окно входа», подключите Torznab API (Jackett/Prowlarr) "
+                    "или загрузите файлы [rutracker.org].t*.torrent кнопкой «🧲 Загрузить .torrent»."
                 )
             if resp.status_code >= 500:
                 raise _format_gateway_error(resp.status_code, dl_url)
@@ -298,18 +446,36 @@ class RuTrackerProvider(DownloadProvider):
                 if creds.get("username") and creds.get("password"):
                     self.vault.update("rutracker", cookies_netscape="")
                     await self.login_with_password(creds["username"], creds["password"])
-                    resp = await _fetch_torrent(self._get_session_cookies())
+                    cookies = self._get_session_cookies()
+                    resp = await _fetch_torrent(cookies)
                     if _is_cloudflare_challenge(resp):
                         raise ProviderAuthError(
-                            "Cloudflare заблокировал автоматическое скачивание .torrent (403 Challenge). "
+                            f"Cloudflare заблокировал автоматическое скачивание .torrent (403 Challenge){note_suffix}. "
                             "Обновите вход через «🌐 1. Открыть окно входа» или загрузите .torrent файлы."
                         )
                     if resp.status_code >= 500:
                         raise _format_gateway_error(resp.status_code, dl_url)
                     data = resp.content
 
+            if not data or not data.startswith(b"d"):
+                vt_magnet = await self._try_extract_magnet_from_viewtopic(topic_id, cookies)
+                if vt_magnet:
+                    return [
+                        ResolvedMediaItem(
+                            item_id=task.item_id,
+                            title=task.title,
+                            season=task.season,
+                            episode=task.episode,
+                            download_url=vt_magnet,
+                            ext=".mkv",
+                            meta={"topic_id": topic_id, "is_magnet": True, "source": "viewtopic_magnet"},
+                        )
+                    ]
+
             if resp.status_code in (401, 403):
-                raise ProviderAuthError("Сессия RuTracker истекла. Обновите вход через «🌐 1. Открыть окно входа».")
+                raise ProviderAuthError(
+                    f"Сессия RuTracker истекла{note_suffix}. Обновите вход через «🌐 1. Открыть окно входа»."
+                )
             if not data or not data.startswith(b"d"):
                 text = data[:2000].decode("utf-8", errors="ignore").lower()
                 if "login" in text or "captcha" in text:
@@ -819,6 +985,98 @@ class RuTrackerProvider(DownloadProvider):
             except Exception:
                 pass
 
+    def _fetch_torrent_bytes_from_magnet(
+        self,
+        magnet_uri: str,
+        work_path: Path,
+        topic_id: str,
+        progress_cb: ProgressCb,
+        cancel_event: Optional[threading.Event],
+    ) -> bytes:
+        """Fetch .torrent metadata from a magnet URI via aria2c or libtorrent and cache it in TORRENTS_DIR."""
+        meta_dir = work_path / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        aria2c = self.resolver.aria2c
+        if progress_cb:
+            progress_cb(2.0, "Получение метаданных торрента (magnet / DHT)...")
+
+        torrent_bytes: Optional[bytes] = None
+        if aria2c:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                str(aria2c),
+                "--bt-metadata-only=true",
+                "--bt-save-metadata=true",
+                "--seed-time=0",
+                "--enable-dht=true",
+                "--dht-entry-point=router.bittorrent.com:6881",
+                f"--dht-file-path={DATA_DIR / 'aria2_dht.dat'}",
+                "--enable-peer-exchange=true",
+                f"--dir={meta_dir}",
+                magnet_uri,
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=self.resolver.subprocess_env(),
+            )
+            deadline = time.monotonic() + 180.0
+            try:
+                while proc.poll() is None:
+                    if cancel_event and cancel_event.is_set():
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                        raise InterruptedError("Получение метаданных magnet остановлено пользователем")
+                    if time.monotonic() > deadline:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                        raise ProviderError("Таймаут получения метаданных magnet (нет сидов/DHT)")
+                    time.sleep(0.5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            saved = sorted(meta_dir.glob("*.torrent"))
+            if saved:
+                torrent_bytes = saved[0].read_bytes()
+        elif has_libtorrent():
+            import libtorrent as lt  # type: ignore
+
+            ses = lt.session()
+            ses.apply_settings({"enable_dht": True, "enable_lsd": True, "enable_upnp": True, "enable_natpmp": True})
+            params = lt.parse_magnet_uri(magnet_uri)
+            params.save_path = str(meta_dir)
+            handle = ses.add_torrent(params)
+            deadline = time.monotonic() + 180.0
+            try:
+                while not handle.status().has_metadata:
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("Получение метаданных magnet остановлено пользователем")
+                    if time.monotonic() > deadline:
+                        raise ProviderError("Таймаут получения метаданных magnet (нет сидов/DHT)")
+                    time.sleep(0.5)
+                ti = handle.torrent_file()
+                if ti is not None:
+                    torrent_bytes = lt.bencode(lt.create_torrent(ti).generate())
+            finally:
+                try:
+                    ses.remove_torrent(handle)
+                except Exception:
+                    pass
+
+        if not torrent_bytes or not torrent_bytes.startswith(b"d"):
+            raise ProviderError("Не удалось получить .torrent метаданные по magnet-ссылке (проверьте DHT/сиды).")
+        if topic_id:
+            try:
+                TORRENTS_DIR.mkdir(parents=True, exist_ok=True)
+                (TORRENTS_DIR / f"t{topic_id}.torrent").write_bytes(torrent_bytes)
+            except OSError:
+                pass
+        return torrent_bytes
+
     def download_item(
         self,
         item: ResolvedMediaItem,
@@ -833,8 +1091,6 @@ class RuTrackerProvider(DownloadProvider):
                 "Торрент-движок не установлен. Нажмите «Установить компоненты» в шапке Web GUI или запустите установщик.",
                 retryable=False,
             )
-        if not item.torrent_bytes:
-            raise ProviderError("Отсутствуют данные .torrent", retryable=False)
 
         dest_dir.mkdir(parents=True, exist_ok=True)
         # Clean up legacy orphaned temporary directories created by older versions
@@ -844,6 +1100,33 @@ class RuTrackerProvider(DownloadProvider):
 
         work_path = dest_dir / f".kadro_dl_{sanitize_filename(item.item_id)}"
         dl_dir = work_path / "dl"
+
+        torrent_bytes = item.torrent_bytes
+        if not torrent_bytes and (item.download_url or "").lower().startswith("magnet:?"):
+            torrent_bytes = self._fetch_torrent_bytes_from_magnet(
+                item.download_url,
+                work_path,
+                str(item.meta.get("topic_id") or ""),
+                progress_cb,
+                cancel_event,
+            )
+            t_info = inspect_torrent_files(torrent_bytes)
+            if not t_info["has_video"]:
+                shutil.rmtree(work_path, ignore_errors=True)
+                raise ProviderNonVideoError(
+                    f"В раздаче по magnet нет видеофайлов (аудиофайлов: {t_info['audio_only_count']})."
+                )
+            if t_info["is_dvd"]:
+                item.is_dvd_vob_set = True
+                item.torrent_file_indices = [v.index for v in t_info["dvd_main_group"]]
+            else:
+                regular = t_info["regular_videos"]
+                target = max(regular, key=lambda x: x.size) if regular else t_info["video_files"][0]
+                item.torrent_file_indices = [target.index]
+            item.torrent_bytes = torrent_bytes
+
+        if not torrent_bytes:
+            raise ProviderError("Отсутствуют данные .torrent", retryable=False)
 
         try:
             t_info = inspect_torrent_files(item.torrent_bytes)

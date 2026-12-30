@@ -118,3 +118,14 @@ def test_preflight_test_dataset_csv():
     assert kp_series.provider == "kinopub"
     assert kp_series.source_id == "75739"
     assert kp_series.is_series is True
+
+
+def test_csv_supports_magnet_links():
+    raw = (
+        "Номер ПУ;Название;Ссылка;Статус\n"
+        "MAG001;Magnet Film;magnet:?xt=urn:btih:FE63F7FA266E8F3F812FF637EB9025413CB58D51&dn=Test;найден\n"
+    ).encode("utf-8")
+    prev, rows = parse_csv_bytes(raw, filename="mag.csv")
+    assert prev.counts["actionable"] == 1
+    assert rows[0].provider == "rutracker"
+    assert rows[0].source_url.startswith("magnet:?xt=urn:btih:")

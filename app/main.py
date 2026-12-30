@@ -330,7 +330,7 @@ def create_app(
         await worker.pause()
         db.close()
 
-    app = FastAPI(title="KadroPipeline", version="2.5.0", lifespan=lifespan)
+    app = FastAPI(title="KadroPipeline", version="2.6.0", lifespan=lifespan)
     app.state.db = db
     app.state.vault = vault
     app.state.worker = worker
