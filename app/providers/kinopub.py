@@ -348,5 +348,6 @@ class KinopubProvider(DownloadProvider):
             headers=item.headers,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
-            timeout_seconds=self.settings.download_timeout_seconds,
+            timeout_seconds=int(self.settings.download_timeout_seconds or 1800),
+            stall_timeout_seconds=int(self.settings.stall_timeout_seconds or 180),
         )

@@ -12,12 +12,19 @@
 * **macOS:** двойной клик по **`Install_Mac.command`** (последующие запуски: `Start_Mac.command`).
 * **Linux:** **`./install_linux.sh`** (последующие запуски: `./start_linux.sh`).
 
-### Docker Compose (Windows / macOS / Linux)
-Полностью изолированный контейнер со встроенными `Python 3.11`, `FFmpeg`, `aria2c`, `libtorrent` и `yt-dlp`:
-* **Windows:** **`Start_Docker_Windows.bat`** (подключает диски хоста в `/host_drives/c..` — без ручного проброса путей в `.env`).
-* **macOS / Linux:** **`./start_docker_mac_linux.sh`** (подключает `/Volumes` на macOS или `/mnt` + `/media` на Linux).
+### Docker Compose — 4 контейнера (Windows / macOS / Linux)
+В v3.0.0 стек разделён на **4 специализированных контейнера** на базе общего образа `kadro-pipeline:local`:
+* **`kadro-web`** — FastAPI Web GUI, WebSocket и пул **параллельных загрузок** (1–8, по умолчанию 2).
+* **`kadro-bittorrent`** — отдельный демон **`aria2c --enable-rpc`** (JSON-RPC) с DHT и жёсткими таймаутами зависания.
+* **`kadro-transcoder`** — выделенный **FFmpeg-контейнер** для перегонки Диск 1 → Диск 2 (`480p 8fps H.264 + AAC 48kHz Mono`).
+* **`kadro-stills`** — выделенный контейнер **нарезки стиллов** Диск 1 → Диск 3 (плоская папка `.webp`) + очистка Диска 1.
+
+Запуск:
+* **Windows:** **`Start_Docker_Windows.bat`** (подключает диски хоста в `/host_drives/c..` во все 4 контейнера — без ручного проброса путей в `.env`).
+* **macOS / Linux:** **`./start_docker_mac_linux.sh`** (подключает `/Volumes` на macOS или `/mnt` + `/media` на Linux во все 4 контейнера).
 * **Готовый образ (GHCR):** при каждом релизе GitHub Actions автоматически публикует **`ghcr.io/asdfrewqha/kadrydow:latest`** (и `:vX.Y.Z`). Для публикации также на **Docker Hub** достаточно добавить секреты `DOCKERHUB_USERNAME` и `DOCKERHUB_TOKEN` в настройках репозитория GitHub.
-* Нативный запуск (`Start_Windows.bat` / `Start_Mac.command`) видит **все** локальные, внешние и сетевые диски системы напрямую, а данные входа синхронизируются между Native и Docker автоматически.
+* **Таймауты и параллелизм:** в Шаге 1 Web GUI задаются `Параллельных загрузок (1–8)`, `Таймаут загрузки`, `Таймаут зависания` и `Таймаут сжатия/стиллов` — зависшая задача снимается автоматически, не останавливая остальные.
+* Нативный запуск (`Start_Windows.bat` / `Start_Mac.command`) также полностью поддерживается в режиме `KADRO_ROLE=all`, а данные входа синхронизируются между Native и Docker автоматически.
 
 После запуска откроется Web GUI: `http://127.0.0.1:8780`.
 

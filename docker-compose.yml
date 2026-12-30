@@ -1,14 +1,116 @@
 services:
-  kadro:
+  bittorrent:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: kadro-pipeline
+    image: kadro-pipeline:local
+    container_name: kadro-bittorrent
     restart: unless-stopped
+    environment:
+      - KADRO_DOCKER=1
+      - TZ=${TZ:-UTC}
+      - ARIA2_RPC_SECRET=${ARIA2_RPC_SECRET:-kadro_local_rpc}
+    command:
+      - aria2c
+      - --enable-rpc=true
+      - --rpc-listen-all=true
+      - --rpc-listen-port=6800
+      - --rpc-secret=${ARIA2_RPC_SECRET:-kadro_local_rpc}
+      - --file-allocation=none
+      - --seed-time=0
+      - --max-concurrent-downloads=8
+      - --enable-dht=true
+      - --dht-entry-point=router.bittorrent.com:6881
+      - --dht-file-path=/app/data/aria2_dht.dat
+      - --enable-peer-exchange=true
+      - --bt-enable-lpd=true
+      - --bt-max-peers=100
+      - --allow-overwrite=true
+      - --auto-file-renaming=false
+      - --continue=true
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os,httpx; s=os.environ.get('ARIA2_RPC_SECRET','kadro_local_rpc'); r=httpx.post('http://127.0.0.1:6800/jsonrpc',json={'jsonrpc':'2.0','id':'hc','method':'aria2.getVersion','params':['token:'+s]},timeout=3,trust_env=False); r.raise_for_status(); assert 'result' in r.json()"
+      interval: 15s
+      timeout: 5s
+      start_period: 5s
+      retries: 5
+
+  web:
+    image: kadro-pipeline:local
+    container_name: kadro-web
+    restart: unless-stopped
+    depends_on:
+      bittorrent:
+        condition: service_healthy
     ports:
       - "127.0.0.1:${KADRO_PORT:-8780}:8780"
     environment:
       - KADRO_DOCKER=1
+      - KADRO_ROLE=downloader
+      - ARIA2_RPC_URL=http://bittorrent:6800/jsonrpc
+      - ARIA2_RPC_SECRET=${ARIA2_RPC_SECRET:-kadro_local_rpc}
       - TZ=${TZ:-UTC}
     volumes:
       - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8780/api/system/status"]
+      interval: 20s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
+
+  transcoder:
+    image: kadro-pipeline:local
+    container_name: kadro-transcoder
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      - KADRO_DOCKER=1
+      - KADRO_ROLE=transcoder
+      - TZ=${TZ:-UTC}
+    command: ["python", "-m", "app.service_runner", "--role", "transcoder"]
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sqlite3,time; c=sqlite3.connect('/app/data/pipeline.db',timeout=5); r=c.execute(\"SELECT updated_at FROM worker_heartbeats WHERE role='transcoder'\").fetchone(); assert r and (time.time()-float(r[0]))<25"
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
+
+  stills:
+    image: kadro-pipeline:local
+    container_name: kadro-stills
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      - KADRO_DOCKER=1
+      - KADRO_ROLE=stills
+      - TZ=${TZ:-UTC}
+    command: ["python", "-m", "app.service_runner", "--role", "stills"]
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sqlite3,time; c=sqlite3.connect('/app/data/pipeline.db',timeout=5); r=c.execute(\"SELECT updated_at FROM worker_heartbeats WHERE role='stills'\").fetchone(); assert r and (time.time()-float(r[0]))<25"
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
