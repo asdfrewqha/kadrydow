@@ -117,20 +117,18 @@ class PipelineWorker:
                 pass
         await self._emit({"type": "queue_state", "state": self.state_dict()})
 
+    def _provider_auth_sig(self, provider: str) -> tuple[bool, bool, int]:
+        summary = self.vault.summary(provider)
+        has_api = bool(summary.get("has_api_token") or summary.get("torznab_url"))
+        return (has_api, bool(summary.get("has_cookies")), int(summary.get("cookie_count") or 0))
+
     async def _run_loop(self) -> None:
-        blocked_providers: set[str] = set()
+        # provider -> (vault_sig_at_failure, error_reason)
+        blocked_auth: dict[str, tuple[tuple[bool, bool, int], str]] = {}
         try:
             while self._running:
                 settings = self.db.get_settings()
-                resolver = BinaryResolver(settings)
-
-                def _has_local_rt(cand: TaskRecord) -> bool:
-                    return RuTrackerProvider(settings, self.vault, resolver).has_local_torrent(cand)
-
-                task = self.db.next_queued_task(
-                    exclude_providers=blocked_providers or None,
-                    local_torrent_checker=_has_local_rt,
-                )
+                task = self.db.next_queued_task()
                 if not task:
                     self._running = False
                     break
@@ -145,6 +143,35 @@ class PipelineWorker:
                         break
                     self._last_vpn_reason = ""
 
+                resolver = BinaryResolver(settings)
+
+                # If this provider already failed auth in this run (and creds didn't change),
+                # fast-fail unworkable tasks so the queue NEVER stalls and finishes with queued == 0.
+                if task.provider in blocked_auth:
+                    saved_sig, saved_reason = blocked_auth[task.provider]
+                    if self._provider_auth_sig(task.provider) != saved_sig:
+                        del blocked_auth[task.provider]
+                    else:
+                        disk1_str = normalize_runtime_path(settings.disk1_path)
+                        disk2_p = Path(normalize_runtime_path(settings.disk2_path)) / f"{task.item_id}.mp4"
+                        disk3_p = Path(normalize_runtime_path(settings.disk3_path)) / task.item_id
+                        can_run_without_auth = (
+                            (not settings.overwrite_existing and is_disk2_ready(disk2_p) and is_disk3_ready(disk3_p))
+                            or (find_existing_disk1_source(disk1_str, task.item_id) is not None)
+                            or (task.source_url or "").strip().lower().startswith("magnet:?")
+                            or (
+                                task.provider == "rutracker"
+                                and RuTrackerProvider(settings, self.vault, resolver).has_local_torrent(task)
+                            )
+                        )
+                        if not can_run_without_auth:
+                            self._fail_task(
+                                task,
+                                f"Пропущено (нет доступа к «{task.provider}»): {saved_reason}",
+                            )
+                            await self._emit({"type": "queue_state", "state": self.state_dict()})
+                            continue
+
                 self._current_task_id = task.id
                 self._last_auth_error = None
                 await self._emit({"type": "queue_state", "state": self.state_dict()})
@@ -153,9 +180,9 @@ class PipelineWorker:
                     if self._last_auth_error:
                         bad_prov, bad_msg = self._last_auth_error
                         self._last_auth_error = None
-                        blocked_providers.add(bad_prov)
+                        blocked_auth[bad_prov] = (self._provider_auth_sig(bad_prov), bad_msg)
                         self._last_queue_alert = (
-                            f"Площадка «{bad_prov}» требует входа ({bad_msg}) — остальные площадки и локальные .torrent продолжают работу."
+                            f"Площадка «{bad_prov}» требует входа ({bad_msg}) — недоступные задачи помечаются ошибкой и пропускаются, остальные площадки и локальные .torrent продолжают работу."
                         )
                         await self._emit(
                             {

@@ -277,6 +277,7 @@ def test_worker_pauses_on_auth_error_and_torrents_upload(tmp_path: Path, monkeyp
         ParsedCsvRow(row_number=2, certificate_number="1001", item_id="1001", title="T1", provider="rutracker", source_id="1820465", classification="ready_verified"),
         ParsedCsvRow(row_number=3, certificate_number="1002", item_id="1002", title="T2", provider="rutracker", source_id="1842606", classification="ready_verified"),
         ParsedCsvRow(row_number=4, certificate_number="1003", item_id="1003", title="T3", provider="kinogo", source_url="https://mov.kinogo1.biz/1.html", classification="ready_verified"),
+        ParsedCsvRow(row_number=5, certificate_number="1004", item_id="1004", title="T4_local", provider="rutracker", source_id="9999999", classification="ready_verified"),
     ]
     db.add_tasks_from_csv(rows)
 
@@ -289,7 +290,7 @@ def test_worker_pauses_on_auth_error_and_torrents_upload(tmp_path: Path, monkeyp
     worker._broadcast_cb = _cap
 
     rt_prov = AsyncMock()
-    rt_prov.resolve.side_effect = ProviderAuthError("Cloudflare 403")
+    rt_prov.resolve.side_effect = [ProviderAuthError("Cloudflare 403"), RuntimeError("local torrent ran")]
     kg_prov = AsyncMock()
     kg_prov.resolve.side_effect = RuntimeError("kinogo ran")
 
@@ -297,7 +298,10 @@ def test_worker_pauses_on_auth_error_and_torrents_upload(tmp_path: Path, monkeyp
         return rt_prov if name == "rutracker" else kg_prov
 
     with patch.object(worker, "_make_provider", side_effect=_prov_factory):
-        with patch("app.worker.RuTrackerProvider.has_local_torrent", return_value=False):
+        with patch(
+            "app.worker.RuTrackerProvider.has_local_torrent",
+            side_effect=lambda t: t.item_id == "1004",
+        ):
             async def _run():
                 await worker.start()
                 await asyncio.wait_for(worker._loop_task, timeout=10)
@@ -306,9 +310,13 @@ def test_worker_pauses_on_auth_error_and_torrents_upload(tmp_path: Path, monkeyp
     t1 = db.get_task_by_item_id("1001")
     t2 = db.get_task_by_item_id("1002")
     t3 = db.get_task_by_item_id("1003")
+    t4 = db.get_task_by_item_id("1004")
     assert t1 is not None and t1.stage == "failed"
-    assert t2 is not None and t2.stage == "queued", "Unauthenticated RuTracker task must stay queued!"
-    assert t3 is not None and t3.message != "В очереди", "Other providers (kinogo) must keep running despite RuTracker auth error!"
+    assert t2 is not None and t2.stage == "failed" and "пропущено" in t2.error.lower()
+    assert t3 is not None and t3.stage == "failed" and "kinogo ran" in t3.error
+    assert t4 is not None and t4.stage == "failed" and "local torrent ran" in t4.error
+    assert rt_prov.resolve.call_count == 2  # T1 remote + T4 local torrent; T2 fast-failed without HTTP!
+    assert db.task_counts().get("queued", 0) == 0
     assert any(e.get("type") == "queue_alert" for e in events)
     assert not any(e.get("type") == "vpn_alert" for e in events)
     assert worker.is_running is False
@@ -387,3 +395,139 @@ def test_smart_dropzone_migration_csv_lookup_and_clear_all(tmp_path: Path, monke
         assert clr.status_code == 200
         assert clr.json()["removed"] == 1
         assert client.get("/api/tasks").json()["tasks"] == []
+
+
+def test_rutracker_official_api_torznab_and_vault_sync(tmp_path: Path, monkeypatch):
+    import json as _json
+    import app.providers.torrent_rt as rt_mod
+    from app.providers.torrent_rt import RuTrackerProvider, build_magnet_uri
+
+    iso_torrents = tmp_path / "empty_torrents"
+    iso_torrents.mkdir()
+    monkeypatch.setattr(rt_mod, "TORRENTS_DIR", iso_torrents)
+
+    # 1. CredentialVault bi-directional mirroring between keyring and vault.enc
+    fake_kr: dict[str, str] = {}
+
+    class _FakeKeyring:
+        @staticmethod
+        def get_keyring():
+            return _FakeKeyring()
+
+        @staticmethod
+        def get_password(_svc: str, key: str):
+            return fake_kr.get(key)
+
+        @staticmethod
+        def set_password(_svc: str, key: str, val: str):
+            fake_kr[key] = val
+
+        @staticmethod
+        def delete_password(_svc: str, key: str):
+            fake_kr.pop(key, None)
+
+    vdir = tmp_path / "vault_sync"
+    # Pre-seed vault.enc with cookies (simulating Docker upload)
+    f_vault = CredentialVault(vault_dir=vdir, force_file_fallback=True)
+    f_vault.set("rutracker", {"cookies_netscape": ".rutracker.org\tTRUE\t/\tTRUE\t0\tbb_session\t0-1-abc\n"})
+    # Seed keyring with username/password only (simulating Native Windows host)
+    fake_kr["rutracker"] = _json.dumps({"username": "u", "password": "p"})
+
+    with patch.dict(sys.modules, {"keyring": _FakeKeyring()}):
+        k_vault = CredentialVault(vault_dir=vdir, force_file_fallback=False)
+        merged = k_vault.get("rutracker")
+        assert merged["username"] == "u"
+        assert "bb_session" in merged["cookies_netscape"]
+        k_vault.update("rutracker", torznab_url="http://127.0.0.1:9117/api")
+        assert "torznab_url" in _json.loads(fake_kr["rutracker"])
+        assert "torznab_url" in f_vault.get("rutracker")
+
+    # 2. Official RuTracker public API v1 returns info_hash -> magnet URI
+    from app.models import TaskRecord
+
+    f_vault.update("rutracker", torznab_url="", api_token="")
+    valid_hash = "FE63F7FA266E8F3F812FF637EB9025413CB58D51"
+    orig_client = httpx.AsyncClient
+
+    def mock_official_api(request: httpx.Request) -> httpx.Response:
+        if "api.rutracker.cc" in str(request.url):
+            return httpx.Response(200, json={"result": {"1820465": valid_hash}})
+        return httpx.Response(404)
+
+    prov = RuTrackerProvider(AppSettings(disk1_path=str(tmp_path / "d1")), f_vault, BinaryResolver())
+    task = TaskRecord(
+        id=1,
+        item_id="221056512",
+        certificate_number="221056512",
+        title="Шарада",
+        provider="rutracker",
+        source_url="https://rutracker.org/forum/viewtopic.php?t=1820465",
+        source_id="1820465",
+    )
+    with patch(
+        "app.providers.torrent_rt.httpx.AsyncClient",
+        side_effect=lambda *a, **kw: orig_client(*a, transport=httpx.MockTransport(mock_official_api), **kw),
+    ):
+        items = asyncio.run(prov.resolve(task))
+    assert len(items) == 1
+    assert items[0].download_url.startswith(f"magnet:?xt=urn:btih:{valid_hash}")
+    assert build_magnet_uri(valid_hash, "Charade").startswith(f"magnet:?xt=urn:btih:{valid_hash}")
+
+    # 3. Torznab XML (Jackett/Prowlarr) returns magnet attribute
+    torznab_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">'
+        '<channel><item><title>Charade</title>'
+        f'<torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{valid_hash}&amp;dn=Charade" />'
+        '</item></channel></rss>'
+    )
+    f_vault.update("rutracker", torznab_url="http://127.0.0.1:9117/api/torznab", api_token="secret")
+
+    def mock_torznab(request: httpx.Request) -> httpx.Response:
+        if "127.0.0.1:9117" in str(request.url):
+            assert request.url.params.get("apikey") == "secret"
+            return httpx.Response(200, text=torznab_xml)
+        return httpx.Response(404)
+
+    with patch(
+        "app.providers.torrent_rt.httpx.AsyncClient",
+        side_effect=lambda *a, **kw: orig_client(*a, transport=httpx.MockTransport(mock_torznab), **kw),
+    ):
+        items_tz = asyncio.run(prov.resolve(task))
+    assert len(items_tz) == 1
+    assert items_tz[0].meta["source"] == "torznab_magnet"
+
+
+def test_browser_auth_captures_existing_profile_session(tmp_path: Path):
+    from app.browser_auth import BrowserLoginManager
+
+    vault = CredentialVault(vault_dir=tmp_path / "bv", force_file_fallback=True)
+    mgr = BrowserLoginManager(profile_dir=tmp_path / "prof")
+
+    class _FakeProc:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=5):
+            pass
+
+    mgr._proc = _FakeProc()  # type: ignore[assignment]
+    mgr._ws_url = "ws://127.0.0.1:1/fake"
+    mgr._vault_ref = vault
+
+    fake_cookies = [
+        {"domain": ".rutracker.org", "name": "bb_session", "value": "0-999-live", "path": "/", "secure": True, "expires": 0}
+    ]
+    captured: list[tuple[str, int]] = []
+
+    async def _on_cap(prov: str, cnt: int, _summary: dict):
+        captured.append((prov, cnt))
+
+    with patch("app.browser_auth._fetch_cdp_cookies", new=AsyncMock(return_value=fake_cookies)):
+        asyncio.run(mgr._watch_session("rutracker", "https://rutracker.org/forum/login.php", vault, _on_cap))
+
+    assert captured == [("rutracker", 1)]
+    assert "bb_session" in vault.get("rutracker")["cookies_netscape"]
