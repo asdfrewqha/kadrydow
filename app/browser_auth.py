@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 import httpx
 
 from app.config import DATA_DIR, is_macos, is_windows
-from app.security import PROVIDER_DOMAINS, PROVIDER_LOGIN_URLS, CredentialVault
+from app.security import PROVIDER_DOMAINS, PROVIDER_LOGIN_URLS, CredentialVault, cookies_netscape_to_dict
 
 AUTH_COOKIE_MARKERS: dict[str, tuple[str, ...]] = {
     "rutracker": ("bb_session",),
@@ -187,6 +187,7 @@ class BrowserLoginManager:
         self._captured_count: int = 0
         self._message: str = ""
         self._error: str = ""
+        self._vault_ref: Optional[CredentialVault] = None
 
     def status(self) -> dict[str, Any]:
         alive = bool(self._proc and self._proc.poll() is None)
@@ -219,6 +220,14 @@ class BrowserLoginManager:
             try:
                 await self._watch_task
             except (asyncio.CancelledError, Exception):
+                pass
+        if not self._completed and self._latest_cookies and self._vault_ref is not None and self._provider:
+            try:
+                count = self._save_snapshot(self._provider, self._vault_ref, login_url=self._login_url)
+                if count > 0:
+                    self._captured_count = count
+                    self._completed = True
+            except Exception:
                 pass
         self._terminate_proc()
 
@@ -260,6 +269,13 @@ class BrowserLoginManager:
     ) -> dict[str, Any]:
         browser = find_chromium_browser()
         if not browser:
+            if os.environ.get("KADRO_DOCKER") == "1":
+                raise RuntimeError(
+                    "Сервер запущен внутри Docker-контейнера (без графического браузера). "
+                    "Загрузите файл cookies.txt / .torrent прямо в этом окне, либо один раз запустите "
+                    "Start_Windows.bat для входа через окно Chrome — сохранённые cookies автоматически "
+                    "подхватятся и в Docker!"
+                )
             raise RuntimeError(
                 "Не найден браузер Chrome, Edge, Brave или Chromium. "
                 "Установите Chrome или загрузите файл cookies.txt вручную."
@@ -294,6 +310,7 @@ class BrowserLoginManager:
         self._completed = False
         self._captured_count = 0
         self._error = ""
+        self._vault_ref = vault
         self._message = "Окно входа открыто. Войдите в аккаунт — cookies сохранятся автоматически!"
 
         try:
@@ -319,6 +336,11 @@ class BrowserLoginManager:
         markers = AUTH_COOKIE_MARKERS.get(provider, ())
         filters = _filters_for(provider, login_url=login_url)
         baseline_markers: Optional[dict[str, str]] = None
+        vault_cookies = cookies_netscape_to_dict(vault.get(provider).get("cookies_netscape") or "")
+
+        def _is_valid_marker(val: str) -> bool:
+            s = (val or "").strip()
+            return bool(s and s.lower() != "deleted")
 
         try:
             while self._proc and self._proc.poll() is None:
@@ -331,20 +353,32 @@ class BrowserLoginManager:
                         if str(c.get("name")) in markers
                         and (not filters or any(f in str(c.get("domain") or "").lower() for f in filters))
                     }
+                    valid_current = {k: v for k, v in current_markers.items() if _is_valid_marker(v)}
+
+                    should_capture = False
                     if baseline_markers is None:
-                        baseline_markers = current_markers
-                    elif markers and current_markers:
+                        baseline_markers = valid_current
+                        # Capture immediately if persistent Chrome profile already holds active auth cookies missing from vault
+                        if valid_current and (
+                            not vault_cookies or any(vault_cookies.get(k) != v for k, v in valid_current.items())
+                        ):
+                            should_capture = True
+                    elif markers and valid_current:
                         changed = any(
                             k not in baseline_markers or baseline_markers[k] != v
-                            for k, v in current_markers.items()
+                            for k, v in valid_current.items()
                         )
                         if changed:
-                            await asyncio.sleep(1.2)
-                            try:
-                                self._latest_cookies = await _fetch_cdp_cookies(self._ws_url)
-                            except Exception:
-                                pass
-                            count = self._save_snapshot(provider, vault, login_url=login_url)
+                            should_capture = True
+
+                    if should_capture:
+                        await asyncio.sleep(1.2)
+                        try:
+                            self._latest_cookies = await _fetch_cdp_cookies(self._ws_url)
+                        except Exception:
+                            pass
+                        count = self._save_snapshot(provider, vault, login_url=login_url)
+                        if count > 0:
                             self._captured_count = count
                             self._completed = True
                             self._message = f"Вход выполнен! Автоматически сохранено cookies: {count} шт."

@@ -8,6 +8,8 @@ on:
       - "feat/**"
       - "fix/**"
       - "hotfix/**"
+    tags:
+      - "v*"
   pull_request:
     branches:
       - main
@@ -66,3 +68,62 @@ jobs:
           docker compose logs
           docker compose down
           exit 1
+
+  docker-publish:
+    needs: [test, docker-smoke]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute image tags
+        id: meta
+        run: |
+          OWNER_LOWER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          REPO_LOWER="$(echo '${{ github.event.repository.name }}' | tr '[:upper:]' '[:lower:]')"
+          GHCR_IMAGE="ghcr.io/${OWNER_LOWER}/${REPO_LOWER}"
+          TAGS="${GHCR_IMAGE}:latest"
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAGS="${TAGS},${GHCR_IMAGE}:${{ github.ref_name }}"
+          fi
+          echo "ghcr_image=${GHCR_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "ghcr_tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.ghcr_tags }}
+
+      - name: Log in to Docker Hub (optional, when secrets configured)
+        if: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push image to Docker Hub (optional)
+        if: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+        run: |
+          DH_IMAGE="${{ secrets.DOCKERHUB_USERNAME }}/kadropipeline"
+          docker build -t "${DH_IMAGE}:latest" .
+          docker push "${DH_IMAGE}:latest"
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            docker tag "${DH_IMAGE}:latest" "${DH_IMAGE}:${{ github.ref_name }}"
+            docker push "${DH_IMAGE}:${{ github.ref_name }}"
+          fi

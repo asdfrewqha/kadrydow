@@ -350,6 +350,23 @@ function openAuthModal(provider) {
       </div>`
       : "";
 
+  const rtApiSection =
+    provider === "rutracker"
+      ? `
+      <div class="auth-section">
+        <h4>🔌 Torznab API (Jackett / Prowlarr) и Magnet</h4>
+        <p class="muted">
+          Официальный публичный API <code>api.rutracker.cc/v1</code> проверяется автоматически (сейчас отключён самим трекером).
+          Для работы по API можно подключить свой индексер Jackett/Prowlarr — или использовать <code>magnet:</code> ссылки / файлы <code>.torrent</code>.
+        </p>
+        <div style="display:flex; flex-direction:column; gap:8px;">
+          <input type="text" id="rtTorznabUrl" placeholder="Torznab URL (например http://127.0.0.1:9117/api/v2.0/indexers/rutracker/results/torznab/api)" />
+          <input type="text" id="rtTorznabKey" placeholder="Torznab API Key" />
+          <button class="btn btn-secondary" id="saveRtApiBtn" type="button">Сохранить Torznab API</button>
+        </div>
+      </div>`
+      : "";
+
   body.innerHTML = `
     <div id="authMsg" class="muted" style="margin-bottom:10px; font-weight:600; color:var(--text);"></div>
 
@@ -369,6 +386,7 @@ function openAuthModal(provider) {
     </div>
 
     ${deviceSection}
+    ${rtApiSection}
 
     <div class="auth-section">
       <h4>🔑 Способ 2: Прямой вход по логину и паролю</h4>
@@ -524,6 +542,25 @@ function openAuthModal(provider) {
         }
       } catch (err) {
         $("authMsg").textContent = `Ошибка: ${err.message}`;
+      }
+    });
+  }
+
+  if ($("saveRtApiBtn")) {
+    $("saveRtApiBtn").addEventListener("click", async () => {
+      try {
+        await api("/api/credentials/rutracker", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            api_token: $("rtTorznabKey").value.trim(),
+            extra: { torznab_url: $("rtTorznabUrl").value.trim() },
+          }),
+        });
+        $("authMsg").textContent = "✅ Настройки Torznab API сохранены!";
+        await loadCredentials();
+      } catch (err) {
+        $("authMsg").textContent = `❌ ${err.message}`;
       }
     });
   }

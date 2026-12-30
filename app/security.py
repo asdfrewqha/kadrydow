@@ -145,6 +145,50 @@ class CredentialVault:
         self._key_path = self._dir / ".vault.key"
         self._force_file = force_file_fallback
         self._backend = "fernet_file" if force_file_fallback else self._detect_keyring()
+        if self._backend == "keyring":
+            self._sync_keyring_and_file()
+
+    def _merge_records(self, file_data: dict[str, Any], kr_data: dict[str, Any]) -> dict[str, Any]:
+        """Merge vault.enc and OS keyring without losing cookies/tokens saved in Docker or Native mode."""
+        if not file_data:
+            return dict(kr_data)
+        if not kr_data:
+            return dict(file_data)
+        merged = dict(file_data)
+        for k, v in kr_data.items():
+            if v in (None, ""):
+                # Keep non-empty value from file_data when keyring field is blank
+                continue
+            merged[k] = v
+        return merged
+
+    def _read_keyring_raw(self, key: str) -> dict[str, Any]:
+        import keyring
+
+        raw = keyring.get_password(SERVICE_NAME, key)
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+
+    def _sync_keyring_and_file(self) -> None:
+        """Mirror existing OS keyring entries into encrypted vault.enc so Docker and Native share credentials."""
+        with self._lock:
+            try:
+                file_store = self._read_file_store()
+                changed = False
+                for key in KNOWN_PROVIDERS:
+                    kr_data = self._read_keyring_raw(key)
+                    f_data = dict(file_store.get(key) or {})
+                    merged = self._merge_records(f_data, kr_data)
+                    if merged and merged != f_data:
+                        file_store[key] = merged
+                        changed = True
+                if changed:
+                    self._write_file_store(file_store)
+            except Exception:
+                # Non-fatal: individual get/set handle fallback cleanly
+                pass
 
     def _detect_keyring(self) -> str:
         try:
@@ -199,34 +243,30 @@ class CredentialVault:
     def get(self, provider: str) -> dict[str, Any]:
         key = provider.lower().strip()
         with self._lock:
+            file_data = dict(self._read_file_store().get(key) or {})
             if self._backend == "keyring":
                 try:
-                    import keyring
-
-                    raw = keyring.get_password(SERVICE_NAME, key)
-                    if not raw:
-                        return {}
-                    data = json.loads(raw)
-                    return data if isinstance(data, dict) else {}
+                    kr_data = self._read_keyring_raw(key)
+                    return self._merge_records(file_data, kr_data)
                 except Exception:
                     self._backend = "fernet_file"
-            return dict(self._read_file_store().get(key) or {})
+            return file_data
 
     def set(self, provider: str, payload: dict[str, Any]) -> None:
         key = provider.lower().strip()
         with self._lock:
             clean = dict(payload or {})
+            # Always mirror into encrypted vault.enc so Docker containers share credentials with Native OS
+            store = self._read_file_store()
+            store[key] = clean
+            self._write_file_store(store)
             if self._backend == "keyring":
                 try:
                     import keyring
 
                     keyring.set_password(SERVICE_NAME, key, json.dumps(clean, ensure_ascii=False))
-                    return
                 except Exception:
                     self._backend = "fernet_file"
-            store = self._read_file_store()
-            store[key] = clean
-            self._write_file_store(store)
 
     def update(self, provider: str, **fields: Any) -> dict[str, Any]:
         with self._lock:
@@ -240,18 +280,17 @@ class CredentialVault:
     def delete(self, provider: str) -> None:
         key = provider.lower().strip()
         with self._lock:
+            store = self._read_file_store()
+            if key in store:
+                del store[key]
+                self._write_file_store(store)
             if self._backend == "keyring":
                 try:
                     import keyring
 
                     keyring.delete_password(SERVICE_NAME, key)
-                    return
                 except Exception:
-                    self._backend = "fernet_file"
-            store = self._read_file_store()
-            if key in store:
-                del store[key]
-                self._write_file_store(store)
+                    pass
 
     def summary(self, provider: str) -> dict[str, Any]:
         data = self.get(provider)
@@ -275,8 +314,9 @@ class CredentialVault:
             "has_cookies": cookie_count > 0,
             "cookie_count": cookie_count,
             "has_active_session": has_active_session,
+            "torznab_url": str(data.get("torznab_url") or data.get("api_url") or ""),
             "backend": self._backend,
-            "configured": has_active_session or (has_user and has_pass),
+            "configured": has_active_session or (has_user and has_pass) or bool(data.get("torznab_url") or data.get("api_url")),
         }
 
     def all_summaries(self) -> list[dict[str, Any]]:
