@@ -209,8 +209,8 @@ def test_cinema_format_matrix_end_to_end(
         assert res.has_audio is False
         assert d2_info.best_audio_index is None
 
-    # Disk 3 verification (exact square-pixel stills geometry)
-    webps = list((d3 / item_id / "chunk-001" / "frames").glob("*.webp"))
+    # Disk 3 verification (flat square-pixel stills geometry)
+    webps = list((d3 / item_id).glob("*.webp"))
     assert len(webps) >= 1, f"{case_id} produced no stills"
     with Image.open(webps[0]) as im:
         assert im.size == d3_size, f"{case_id} Disk 3 WebP size {im.size} != {d3_size}"
@@ -259,7 +259,7 @@ def test_dvd_4_3_intro_then_16_9_feature_preserves_16_9_framing(tmp_path: Path):
     assert task is not None
     res = asyncio.run(PipelineWorker(db=db, vault=vault).process_single_task(task.id, settings=settings, resolver_override=resolver))
     assert res.stage == "completed"
-    webps = list((d3 / "DVD_INTRO_MIX" / "chunk-001" / "frames").glob("*.webp"))
+    webps = list((d3 / "DVD_INTRO_MIX").glob("*.webp"))
     assert webps
     with Image.open(webps[0]) as im:
         assert im.size == (854, 480)
@@ -310,8 +310,8 @@ def test_multitrack_russian_audio_preference_and_only_sharpest_stills(tmp_path: 
     assert task is not None
     res = asyncio.run(PipelineWorker(db=db, vault=vault).process_single_task(task.id, settings=settings, resolver_override=resolver))
     assert res.stage == "completed"
-    cat = json.loads((d3 / "RUS_MULTI" / "chunk-001" / "catalog.json").read_text(encoding="utf-8"))
-    webps = list((d3 / "RUS_MULTI" / "chunk-001" / "frames").glob("*.webp"))
+    cat = json.loads((d3 / "RUS_MULTI" / "catalog.json").read_text(encoding="utf-8"))
+    webps = list((d3 / "RUS_MULTI").glob("*.webp"))
     assert len(cat["frames"]) == len(webps) == 1
     assert cat["frames"][0]["selected_by_sharpness"] is True
     db.close()

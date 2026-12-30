@@ -539,6 +539,23 @@ class WebHlsProvider(DownloadProvider):
             retryable=False,
         )
 
+    def _probe_hls_playlist_duration(self, playlist_url: str, headers: Optional[dict[str, str]] = None) -> float:
+        if not (playlist_url or "").startswith("http"):
+            return 0.0
+        try:
+            with httpx.Client(
+                follow_redirects=True,
+                timeout=httpx.Timeout(8.0, connect=4.0),
+                trust_env=True,
+                headers=headers or {"User-Agent": BROWSER_UA},
+            ) as client:
+                resp = client.get(playlist_url)
+            if resp.status_code != 200 or "#EXTINF:" not in (resp.text or ""):
+                return 0.0
+            return sum(float(x) for x in re.findall(r"#EXTINF:([0-9.]+)", resp.text))
+        except Exception:
+            return 0.0
+
     def _download_hls_with_ffmpeg(
         self,
         m3u8_url: str,
@@ -546,6 +563,7 @@ class WebHlsProvider(DownloadProvider):
         headers: Optional[dict[str, str]] = None,
         progress_cb: ProgressCb = None,
         cancel_event: Optional[threading.Event] = None,
+        vkey: str = "generic",
     ) -> Path:
         """Download an unencrypted HLS (.m3u8) stream (video + audio) directly via FFmpeg."""
         ffmpeg, _ = self.resolver.require_ffmpeg()
@@ -553,13 +571,20 @@ class WebHlsProvider(DownloadProvider):
         part_file = dest_file.with_name(dest_file.name + ".part")
         part_file.unlink(missing_ok=True)
 
+        req_headers: dict[str, str] = dict(headers or {})
+        if not any(k.lower() == "cookie" for k in req_headers):
+            ck_dict = cookies_netscape_to_dict(self.vault.get(vkey).get("cookies_netscape") or "")
+            if ck_dict:
+                req_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in ck_dict.items())
+
         video_url, audio_url = resolve_hls_master_streams(
             m3u8_url,
-            headers=headers,
+            headers=req_headers,
             prefer_sdr=self.settings.prefer_sdr,
         )
+        total_duration = self._probe_hls_playlist_duration(video_url, req_headers)
 
-        hdr_blob = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items() if v)
+        hdr_blob = "".join(f"{k}: {v}\r\n" for k, v in req_headers.items() if v)
         cmd = [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1"]
         if hdr_blob:
             cmd.extend(["-headers", hdr_blob])
@@ -606,16 +631,26 @@ class WebHlsProvider(DownloadProvider):
         t.start()
         try:
             if proc.stdout:
+                last_mb = 0.0
                 for raw in proc.stdout:
                     if cancel_event and cancel_event.is_set():
                         proc.terminate()
                         proc.wait(timeout=10)
                         part_file.unlink(missing_ok=True)
                         raise InterruptedError("Загрузка HLS остановлена пользователем")
-                    if progress_cb and raw.startswith("total_size="):
+                    if raw.startswith("total_size="):
                         try:
-                            mb = int(raw.split("=", 1)[1].strip()) / (1024 * 1024)
-                            progress_cb(50.0, f"Скачивание HLS (FFmpeg): {mb:.1f} МБ")
+                            last_mb = int(raw.split("=", 1)[1].strip()) / (1024 * 1024)
+                            if progress_cb and total_duration <= 0:
+                                progress_cb(50.0, f"Скачивание HLS (FFmpeg): {last_mb:.1f} МБ")
+                        except ValueError:
+                            pass
+                    elif (raw.startswith("out_time_us=") or raw.startswith("out_time_ms=")) and total_duration > 0 and progress_cb:
+                        try:
+                            sec = float(raw.split("=", 1)[1].strip()) / 1_000_000.0
+                            pct = min(99.0, max(1.0, (sec / total_duration) * 99.0))
+                            size_note = f" · {last_mb:.1f} МБ" if last_mb > 0 else ""
+                            progress_cb(pct, f"Скачивание HLS: {pct:.0f}%{size_note}")
                         except ValueError:
                             pass
             rc = proc.wait()
@@ -711,7 +746,7 @@ class WebHlsProvider(DownloadProvider):
             msg = str(exc)
             _check_captcha_or_drm(msg)
             if ".m3u8" in url.lower():
-                return self._download_hls_with_ffmpeg(url, dest_file, extra_headers, progress_cb, cancel_event)
+                return self._download_hls_with_ffmpeg(url, dest_file, extra_headers, progress_cb, cancel_event, vkey=vkey)
             raise ProviderError(f"Ошибка загрузки yt-dlp: {msg[:300]}") from exc
         finally:
             if ck_path:

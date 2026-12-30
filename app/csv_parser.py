@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import csv
 import io
-import json
 import re
 from pathlib import Path
 from typing import Optional
 
 from app.config import sanitize_filename
+from app.media.disk_state import VIDEO_EXTENSIONS, check_item_disk_state
 from app.models import AppSettings, CsvPreviewResult, ParsedCsvRow, ProviderName
 from app.providers.bencode import is_torrent_bytes
 
@@ -51,7 +51,6 @@ NEGATIVE_STATUSES = {
     "none",
     "skip",
 }
-VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".m4v", ".ts", ".m2ts", ".webm", ".wmv", ".mpg", ".mpeg", ".vob")
 
 
 def detect_encoding_and_text(raw_bytes: bytes) -> tuple[str, str]:
@@ -93,45 +92,6 @@ def _is_audio_only_candidate(candidate_title: str) -> bool:
     if not candidate_title:
         return False
     return bool(AUDIO_ONLY_RE.search(candidate_title)) and not bool(VIDEO_MARKER_RE.search(candidate_title))
-
-
-def check_item_disk_state(item_id: str, settings: Optional[AppSettings]) -> dict[str, bool]:
-    """Check whether Disk 1 source, Disk 2 MP4, and Disk 3 Kadroteka stills already exist."""
-    if not settings:
-        return {"disk1": False, "disk2": False, "disk3": False, "completed": False}
-    has_d1 = False
-    if settings.disk1_path:
-        d1 = Path(settings.disk1_path)
-        if d1.is_dir():
-            for ext in VIDEO_EXTENSIONS:
-                if (d1 / f"{item_id}{ext}").is_file():
-                    has_d1 = True
-                    break
-
-    has_d2 = False
-    if settings.disk2_path:
-        d2_file = Path(settings.disk2_path) / f"{item_id}.mp4"
-        try:
-            has_d2 = d2_file.is_file() and d2_file.stat().st_size > 1024
-        except OSError:
-            has_d2 = False
-
-    has_d3 = False
-    if settings.disk3_path:
-        job_file = Path(settings.disk3_path) / item_id / "job.json"
-        if job_file.is_file():
-            try:
-                job = json.loads(job_file.read_text(encoding="utf-8"))
-                has_d3 = job.get("status") == "awaiting_visual_review"
-            except (OSError, ValueError):
-                has_d3 = False
-
-    return {
-        "disk1": has_d1,
-        "disk2": has_d2,
-        "disk3": has_d3,
-        "completed": has_d2 and has_d3,
-    }
 
 
 def _detect_schema(columns: list[str]) -> str:

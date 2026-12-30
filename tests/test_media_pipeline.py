@@ -176,28 +176,26 @@ def test_full_three_disk_pipeline_sdr_audio_cleanup_and_dedup(tmp_path: Path):
     assert info.best_audio_sample_rate == 48000
     assert info.best_audio_channels == 1
 
-    # 3. Disk 3 exact Kadroteka structure
+    # 3. Disk 3 clean flat stills layout (zero chunk-* subfolders, zero batch-decode.log)
     out_d3 = d3 / cert_id
-    job_file = out_d3 / "job.json"
-    assert job_file.is_file()
-    job = json.loads(job_file.read_text(encoding="utf-8"))
-    assert job["status"] == "awaiting_visual_review"
-    assert job["editorial_review"] == "pending"
-    assert len(job["chunks"]) >= 1
+    assert not any(p.is_dir() and p.name.startswith("chunk-") for p in out_d3.iterdir())
+    assert not (out_d3 / "job.json").exists()
+    assert not (out_d3 / "batch-decode.log").exists()
+    assert not (out_d3 / ".work").exists()
 
-    chunk_dir = out_d3 / "chunk-001"
-    catalog_file = chunk_dir / "catalog.json"
-    editorial_file = chunk_dir / "editorial.csv"
+    catalog_file = out_d3 / "catalog.json"
+    editorial_file = out_d3 / "editorial.csv"
     assert catalog_file.is_file()
     assert editorial_file.is_file()
 
     catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
+    assert catalog["status"] == "completed"
+    assert catalog["layout"] == "flat"
     assert len(catalog["frames"]) >= 1
-    assert len(catalog["contact_sheets"]) >= 1
-    for sheet in catalog["contact_sheets"]:
-        assert (chunk_dir / sheet).is_file()
+    assert catalog["frame_count"] == len(catalog["frames"])
     for frame in catalog["frames"]:
-        fp = chunk_dir / frame["image"]
+        assert "/" not in frame["image"] and "\\" not in frame["image"]
+        fp = out_d3 / frame["image"]
         assert fp.is_file() and fp.suffix == ".webp"
 
     with editorial_file.open("r", encoding="utf-8-sig") as f:
@@ -270,7 +268,7 @@ def test_hdr_source_auto_tonemaps_to_sdr_without_error(tmp_path: Path):
     assert out_info.best_audio_sample_rate == 48000
     assert out_info.best_audio_channels == 1
 
-    catalog = json.loads((d3 / cert_id / "chunk-001" / "catalog.json").read_text(encoding="utf-8"))
+    catalog = json.loads((d3 / cert_id / "catalog.json").read_text(encoding="utf-8"))
     assert catalog["color_pipeline"]["interpretation"] == "hdr_tonemapped_to_bt709_sdr"
     db.close()
 
@@ -364,5 +362,68 @@ def test_dvd_multi_vob_streaming_remux_pts_reset_and_low_space_consume(tmp_path:
     assert abs(d2_info.fps - 8.0) < 0.2
     assert d2_info.best_audio_sample_rate == 48000
     assert d2_info.best_audio_channels == 1
-    assert (d3 / cert_id / "job.json").is_file()
+    assert (d3 / cert_id / "catalog.json").is_file()
     db.close()
+
+
+def test_multichunk_flat_stills_and_legacy_flattener(tmp_path: Path):
+    from PIL import Image
+    from app.media.disk_state import is_disk3_ready
+    from app.media.stills_extractor import extract_stills_to_disk3, flatten_legacy_stills_dir
+
+    resolver = _require_ffmpeg_or_skip()
+    src = tmp_path / "multi.mp4"
+    _make_multiscene_sdr_video(src, resolver)  # 6s video, 3 distinct scenes
+    flat_dir = tmp_path / "flat_out"
+    res = extract_stills_to_disk3(src, flat_dir, resolver, chunk_seconds=2, generate_contact_sheets=True)
+    assert res["status"] == "completed"
+    assert res["layout"] == "flat"
+    assert res["chunk_count"] == 3
+    assert not any(p.is_dir() for p in flat_dir.iterdir()), f"Unexpected dirs: {list(flat_dir.iterdir())}"
+    webps = sorted(flat_dir.glob("*.webp"))
+    assert len(webps) == res["frame_count"] >= 3
+    assert len({p.name for p in webps}) == len(webps)
+    assert len(res["contact_sheets"]) >= 1
+    assert is_disk3_ready(flat_dir) is True
+
+    # Build a synthetic legacy chunked folder with colliding local plan names p0001 in chunk-001 and chunk-002
+    leg = tmp_path / "legacy_film"
+    for cname, color in (("chunk-001", (255, 0, 0)), ("chunk-002", (0, 0, 255))):
+        fdir = leg / cname / "frames"
+        fdir.mkdir(parents=True)
+        Image.new("RGB", (64, 48), color).save(fdir / "p0001w01c1.webp", format="WEBP", lossless=True)
+        cat = {
+            "source_path": "old.mp4",
+            "source_sha256": "abc",
+            "source_metadata": {},
+            "color_pipeline": {"interpretation": "bt709_sdr_from_metadata"},
+            "parameters": {},
+            "detected_plan_boundaries_seconds": [0.0, 1.0],
+            "frames": [
+                {
+                    "id": "p0001w01c1",
+                    "image": "frames/p0001w01c1.webp",
+                    "timecode": "00:00:00.500",
+                    "source_pts": 500,
+                    "source_time_base": "1/1000",
+                    "selected_by_sharpness": True,
+                    "possible_duplicates": [],
+                    "analysis": {"flags": []},
+                }
+            ],
+        }
+        (leg / cname / "catalog.json").write_text(json.dumps(cat), encoding="utf-8")
+    (leg / "job.json").write_text(json.dumps({"status": "awaiting_visual_review"}), encoding="utf-8")
+    assert is_disk3_ready(leg) is True
+
+    fres = flatten_legacy_stills_dir(leg, keep_contact_sheets=False)
+    assert fres["flattened"] is True
+    assert fres["frames"] == 2
+    assert not (leg / "chunk-001").exists()
+    assert not (leg / "chunk-002").exists()
+    assert not (leg / "job.json").exists()
+    assert (leg / "p0001w01c1.webp").is_file()
+    assert (leg / "p0002w01c1.webp").is_file()
+    assert (leg / "catalog.json").is_file()
+    assert (leg / "editorial.csv").is_file()
+    assert is_disk3_ready(leg) is True
