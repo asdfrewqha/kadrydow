@@ -1,4 +1,4 @@
-"""Real end-to-end FFmpeg tests: Disk 1 -> Disk 2 (480p 8fps + 48kHz mono AAC + HDR->SDR) -> Disk 3 (Kadroteka) -> Disk 1 delete -> Dedup skip."""
+"""Real end-to-end FFmpeg tests: Disk 1 -> Disk 2 (MKV 480p, все дорожки, кадры титров) -> Disk 3 (Kadroteka) -> Disk 1 delete -> Dedup skip."""
 from __future__ import annotations
 
 import asyncio
@@ -14,6 +14,7 @@ PIPELINE_ROOT = Path(__file__).resolve().parent.parent
 if str(PIPELINE_ROOT) not in sys.path:
     sys.path.insert(0, str(PIPELINE_ROOT))
 
+from app.media.disk_state import disk2_video_path
 from app.config import BinaryResolver
 from app.db import PipelineDB
 from app.media.probe import probe_media
@@ -129,6 +130,7 @@ def test_full_three_disk_pipeline_sdr_audio_cleanup_and_dedup(tmp_path: Path):
     source = d1 / f"{cert_id}.mp4"
     _make_multiscene_sdr_video(source, resolver)
     assert source.is_file()
+    src_fps = probe_media(source, resolver, sample_color_frames=False).fps
 
     db = PipelineDB(db_path=tmp_path / "test.db")
     vault = CredentialVault(vault_dir=tmp_path / "vault", force_file_fallback=True)
@@ -164,11 +166,12 @@ def test_full_three_disk_pipeline_sdr_audio_cleanup_and_dedup(tmp_path: Path):
     assert not source.exists(), "Disk 1 source file must be deleted after Disk 2 & Disk 3 succeed"
 
     # 2. Disk 2 video & audio strict compliance
-    out_d2 = d2 / f"{cert_id}.mp4"
+    out_d2 = disk2_video_path(d2, cert_id)
     assert out_d2.is_file()
+    assert any((d2 / "Кадры_титров" / cert_id / "open").glob("*.jpg"))
     info = probe_media(out_d2, resolver, sample_color_frames=False)
-    assert info.height == 480
-    assert abs(info.fps - 8.0) < 0.2
+    assert info.width <= 854
+    assert abs(info.fps - src_fps) < 0.2
     assert info.video_codec == "h264"
     assert info.pix_fmt == "yuv420p"
     assert info.best_audio_index is not None, "Audio track must be preserved!"
@@ -257,13 +260,12 @@ def test_hdr_source_auto_tonemaps_to_sdr_without_error(tmp_path: Path):
     worker = PipelineWorker(db=db, vault=vault)
     result = asyncio.run(worker.process_single_task(task.id, settings=settings, resolver_override=resolver))
 
-    assert result.stage == "completed"
+    assert result.stage == "completed", result.error
     assert result.was_hdr is True
     assert not source.exists()
 
-    out_d2 = d2 / f"{cert_id}.mp4"
-    out_info = probe_media(out_d2, resolver, sample_color_frames=False)
-    assert out_info.height == 480
+    out_info = probe_media(disk2_video_path(d2, cert_id), resolver, sample_color_frames=False)
+    assert out_info.width <= 854
     assert out_info.color_transfer == "bt709"
     assert out_info.best_audio_sample_rate == 48000
     assert out_info.best_audio_channels == 1
@@ -356,10 +358,10 @@ def test_dvd_multi_vob_streaming_remux_pts_reset_and_low_space_consume(tmp_path:
 
     assert result.stage == "completed"
     assert not out_mkv.exists()
-    out_d2 = d2 / f"{cert_id}.mp4"
+    out_d2 = disk2_video_path(d2, cert_id)
     d2_info = probe_media(out_d2, resolver, sample_color_frames=False)
-    assert d2_info.height == 480
-    assert abs(d2_info.fps - 8.0) < 0.2
+    assert d2_info.width <= 854
+    assert abs(d2_info.fps - 25.0) < 0.2
     assert d2_info.best_audio_sample_rate == 48000
     assert d2_info.best_audio_channels == 1
     assert (d3 / cert_id / "catalog.json").is_file()

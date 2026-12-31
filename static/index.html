@@ -63,7 +63,7 @@
         </button>
         <span class="pipe-arrow" aria-hidden="true">→</span>
         <button type="button" class="pipe-step pipe-info" data-pipe-stage="downloaded,transcoding">
-          <span class="pipe-label">Диск 2 · 480p 8fps</span>
+          <span class="pipe-label">Диск 2 · MKV 480p</span>
           <strong class="pipe-count" id="pipeTranscodeCount">0</strong>
         </button>
         <span class="pipe-arrow" aria-hidden="true">→</span>
@@ -116,7 +116,7 @@
           </div>
 
           <div class="disk-row">
-            <label for="disk2Input">Диск 2 — Сжатие 480p · 8fps · H.264 · AAC 48kHz Mono</label>
+            <label for="disk2Input">Диск 2 — Сжатие MKV · до 854 px · H.264 CRF 26 · все дорожки · кадры титров</label>
             <div class="input-group">
               <input type="text" id="disk2Input" placeholder="Выберите папку / том..." />
               <button class="btn btn-secondary" type="button" data-pick="disk2">Обзор...</button>
@@ -125,7 +125,7 @@
           </div>
 
           <div class="disk-row">
-            <label for="disk3Input">Диск 3 — Стиллы (плоская папка .webp + catalog.json)</label>
+            <label for="disk3Input">Диск 3 — Стиллы, необязательно (пусто = не нарезать)</label>
             <div class="input-group">
               <input type="text" id="disk3Input" placeholder="Выберите папку / том..." />
               <button class="btn btn-secondary" type="button" data-pick="disk3">Обзор...</button>
@@ -164,10 +164,6 @@
           <details class="advanced-details">
             <summary>⚙ Расширенные параметры видео и стиллов</summary>
             <div class="params-grid advanced-grid">
-              <label class="field-compact">
-                <span>Видео CRF (18–40)</span>
-                <input type="number" id="videoCrfInput" min="18" max="40" value="28" />
-              </label>
               <label class="field-compact">
                 <span>Порог сцен (0.06–0.94)</span>
                 <input type="number" id="sceneThresholdInput" min="0.06" max="0.94" step="0.01" value="0.30" />
@@ -336,7 +332,7 @@
               <th class="col-pu">ПУ / Серия</th>
               <th>Фильм / Источник</th>
               <th class="col-prog">Диск 1 (Загрузка)</th>
-              <th class="col-prog">Диск 2 (480p 8fps)</th>
+              <th class="col-prog">Диск 2 (MKV 480p)</th>
               <th class="col-prog">Диск 3 (Стиллы)</th>
               <th class="col-status">Статус</th>
               <th class="col-actions">Действия</th>

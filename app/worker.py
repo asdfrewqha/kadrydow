@@ -18,7 +18,7 @@ from typing import Any, Callable, Coroutine, Literal, Optional
 
 from app.config import BinaryResolver, get_disk_usage, normalize_runtime_path
 from app.db import PipelineDB
-from app.media.disk_state import is_disk2_ready, is_disk3_ready
+from app.media.disk_state import disk2_video_path, disk3_state, is_disk2_ready, is_disk3_ready
 from app.media.probe import MediaInfo, probe_media
 from app.media.stills_extractor import extract_stills_to_disk3
 from app.media.transcoder import transcode_to_disk2
@@ -310,10 +310,10 @@ class PipelineWorker:
 
     def _can_run_without_auth(self, task: TaskRecord, settings: AppSettings, resolver: BinaryResolver) -> bool:
         disk1_str = normalize_runtime_path(settings.disk1_path)
-        disk2_p = Path(normalize_runtime_path(settings.disk2_path)) / f"{task.item_id}.mp4"
-        disk3_p = Path(normalize_runtime_path(settings.disk3_path)) / task.item_id
+        disk2_p = disk2_video_path(Path(normalize_runtime_path(settings.disk2_path)), task.item_id)
+        disk3, _ = disk3_state(settings)
         return (
-            (not settings.overwrite_existing and is_disk2_ready(disk2_p) and is_disk3_ready(disk3_p))
+            (not settings.overwrite_existing and is_disk2_ready(disk2_p) and (disk3 is None or is_disk3_ready(disk3 / task.item_id)))
             or (find_existing_disk1_source(disk1_str, task.item_id) is not None)
             or (task.source_url or "").strip().lower().startswith("magnet:?")
             or (
@@ -422,7 +422,7 @@ class PipelineWorker:
             task = self.db.claim_next_task(
                 "downloaded",
                 "transcoding",
-                "Перекодирование для Диска 2 (480p 8fps + звук)...",
+                "Сжатие для Диска 2 (MKV, все дорожки + кадры титров)...",
             )
             if not task:
                 await asyncio.sleep(0.8)
@@ -519,18 +519,18 @@ class PipelineWorker:
     ) -> Optional[Path]:
         disk1 = Path(normalize_runtime_path(cfg.disk1_path))
         disk2 = Path(normalize_runtime_path(cfg.disk2_path))
-        disk3 = Path(normalize_runtime_path(cfg.disk3_path))
-        for d in (disk1, disk2, disk3):
+        disk3, d3_status = disk3_state(cfg)
+        for d in filter(None, (disk1, disk2, disk3)):
             d.mkdir(parents=True, exist_ok=True)
 
-        dest_d2 = disk2 / f"{task.item_id}.mp4"
-        dest_d3 = disk3 / task.item_id
+        dest_d2 = disk2_video_path(disk2, task.item_id)
+        dest_d3 = disk3 / task.item_id if disk3 else None
 
         # 0. Deduplication check
-        if not cfg.overwrite_existing and is_disk2_ready(dest_d2) and is_disk3_ready(dest_d3):
+        if not cfg.overwrite_existing and is_disk2_ready(dest_d2) and (dest_d3 is None or is_disk3_ready(dest_d3)):
             existing_d1 = find_existing_disk1_source(str(disk1), task.item_id)
             deleted = False
-            if existing_d1 and cfg.delete_source_after_processing:
+            if existing_d1 and cfg.delete_source_after_processing and d3_status != "missing":
                 deleted = self._safe_delete_source(task, existing_d1)
             updated = self.db.update_task(
                 task.id,
@@ -539,12 +539,12 @@ class PipelineWorker:
                 transcode_progress=100.0,
                 stills_progress=100.0,
                 disk2_path=str(dest_d2),
-                disk3_dir=str(dest_d3),
+                disk3_dir=str(dest_d3 or ""),
                 source_deleted=deleted or not bool(existing_d1),
-                message="Пропущено (уже готово на Дисках 2 и 3)",
+                message="Пропущено (уже готово)",
                 error="",
             )
-            self.db.add_log(task.id, "Дедуп: готовые файлы найдены на Дисках 2 и 3 — пропуск.")
+            self.db.add_log(task.id, "Дедуп: готовые файлы найдены — пропуск.")
             if updated:
                 await self._emit({"type": "task_updated", "task": updated.model_dump()})
             return None
@@ -720,7 +720,7 @@ class PipelineWorker:
     ) -> bool:
         disk2 = Path(normalize_runtime_path(cfg.disk2_path))
         disk2.mkdir(parents=True, exist_ok=True)
-        dest_d2 = disk2 / f"{task.item_id}.mp4"
+        dest_d2 = disk2_video_path(disk2, task.item_id)
 
         if not cfg.overwrite_existing and is_disk2_ready(dest_d2):
             upd: dict[str, Any] = {"transcode_progress": 100.0, "disk2_path": str(dest_d2)}
@@ -759,7 +759,7 @@ class PipelineWorker:
             task.id,
             stage="transcoding",
             transcode_progress=1.0,
-            message="Перекодирование для Диска 2 (480p 8fps + звук)...",
+            message="Сжатие для Диска 2 (MKV, все дорожки + кадры титров)...",
         ) or task
         await self._emit({"type": "task_updated", "task": task.model_dump()})
 
@@ -812,9 +812,11 @@ class PipelineWorker:
         cancel_token: _TaskCancelToken,
     ) -> bool:
         disk2 = Path(normalize_runtime_path(cfg.disk2_path))
-        disk3 = Path(normalize_runtime_path(cfg.disk3_path))
+        disk3, d3_status = disk3_state(cfg)
+        dest_d2 = disk2_video_path(disk2, task.item_id)
+        if disk3 is None:
+            return await self._finish_without_stills(task, cfg, dest_d2, d3_status)
         disk3.mkdir(parents=True, exist_ok=True)
-        dest_d2 = disk2 / f"{task.item_id}.mp4"
         dest_d3 = disk3 / task.item_id
         source_path = self._resolve_task_source_path(task, cfg)
 
@@ -907,6 +909,37 @@ class PipelineWorker:
             source_deleted=deleted,
             error="",
             message=done_msg,
+        )
+        if final:
+            await self._emit({"type": "task_updated", "task": final.model_dump()})
+        return True
+
+    async def _finish_without_stills(self, task: TaskRecord, cfg: AppSettings, dest_d2: Path, d3_status: str) -> bool:
+        """Диск 3 не выбран или не подключён: завершить задачу без стиллов."""
+        if not is_disk2_ready(dest_d2):
+            self._fail_task(task, "Сжатая копия на Диске 2 не найдена")
+            return False
+        deleted = False
+        if d3_status == "missing":
+            # Диск могли отключить случайно: исходник сохраняем, чтобы стиллы можно было сделать позже
+            msg = "Готово без стиллов: Диск 3 не подключён, исходник сохранён"
+        else:
+            source_path = self._resolve_task_source_path(task, cfg)
+            if cfg.delete_source_after_processing and source_path is not None:
+                deleted = self._safe_delete_source(task, source_path)
+            msg = "Готово без стиллов: Диск 3 не выбран" + (" (исходник удалён)" if deleted else "")
+        self.db.add_log(task.id, msg)
+        final = self.db.update_task(
+            task.id,
+            stage="completed",
+            download_progress=100.0,
+            transcode_progress=100.0,
+            stills_progress=100.0,
+            disk2_path=str(dest_d2),
+            disk3_dir="",
+            source_deleted=deleted,
+            error="",
+            message=msg,
         )
         if final:
             await self._emit({"type": "task_updated", "task": final.model_dump()})

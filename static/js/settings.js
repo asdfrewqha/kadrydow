@@ -38,7 +38,6 @@ function readFormPayload() {
     download_timeout_seconds: clampInt($("dlTimeoutMinInput").value, 1, 480, 30) * 60,
     stall_timeout_seconds: clampInt($("stallTimeoutMinInput").value, 1, 60, 3) * 60,
     processing_timeout_seconds: clampInt($("procTimeoutMinInput").value, 1, 480, 45) * 60,
-    video_crf: clampInt($("videoCrfInput").value, 18, 40, 28),
     chunk_seconds: clampInt($("chunkSecondsInput").value, 30, 600, 300),
     scene_threshold: clampFloat($("sceneThresholdInput").value, 0.06, 0.94, 0.3),
     stills_max_width: clampInt($("stillsMaxWidthInput").value, 0, 7680, 1920),
@@ -62,7 +61,6 @@ function applySettingsToForm(s) {
   $("dlTimeoutMinInput").value = String(Math.max(1, Math.round((s.download_timeout_seconds ?? 1800) / 60)));
   $("stallTimeoutMinInput").value = String(Math.max(1, Math.round((s.stall_timeout_seconds ?? 180) / 60)));
   $("procTimeoutMinInput").value = String(Math.max(1, Math.round((s.processing_timeout_seconds ?? 2700) / 60)));
-  $("videoCrfInput").value = String(s.video_crf ?? 28);
   $("chunkSecondsInput").value = String(s.chunk_seconds ?? 300);
   $("sceneThresholdInput").value = String(s.scene_threshold ?? 0.3);
   $("stillsMaxWidthInput").value = String(s.stills_max_width ?? 1920);
@@ -85,7 +83,7 @@ export function updateCollapsedSummary() {
   const s = state.settings || {};
   const d1 = s.disk1_path ? shortPath(s.disk1_path) : "не задан";
   const d2 = s.disk2_path ? shortPath(s.disk2_path) : "не задан";
-  const d3 = s.disk3_path ? shortPath(s.disk3_path) : "не задан";
+  const d3 = s.disk3_path ? shortPath(s.disk3_path) : "без стиллов";
   const par = s.parallel_downloads ?? 2;
   el.textContent = `Д1: ${d1} · Д2: ${d2} · Д3: ${d3} · Потоков: ${par}`;
 }

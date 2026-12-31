@@ -59,7 +59,9 @@ def test_csv_cp1251_and_dedup_detection(tmp_path: Path):
     for d in (d1, d2, d3):
         d.mkdir()
     # Create completed item 1110001
-    (d2 / "1110001.mp4").write_bytes(b"\x00" * 2048)
+    (d2 / "1110001").mkdir()
+    (d2 / "1110001" / "1110001.mkv").write_bytes(b"\x00" * 2048)
+    (d2 / "1110001" / "проверка.json").write_text('{"готово": true}', encoding="utf-8")
     (d3 / "1110001").mkdir()
     (d3 / "1110001" / "job.json").write_text(json.dumps({"status": "awaiting_visual_review"}), encoding="utf-8")
     # Create disk1-only item 1110002

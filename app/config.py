@@ -58,7 +58,7 @@ def default_disk_paths() -> tuple[str, str, str]:
     return (
         os.environ.get("KADRO_DEFAULT_DISK1") or str(base / "disk1_sources"),
         os.environ.get("KADRO_DEFAULT_DISK2") or str(base / "disk2_transcoded"),
-        os.environ.get("KADRO_DEFAULT_DISK3") or str(base / "disk3_stills"),
+        os.environ.get("KADRO_DEFAULT_DISK3") or "",  # Диск 3 необязателен: без него стиллы не нарезаются
     )
 
 

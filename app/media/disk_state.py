@@ -24,11 +24,23 @@ VIDEO_EXTENSIONS: tuple[str, ...] = (
 )
 
 
-def is_disk2_ready(mp4_path: Path) -> bool:
-    """Return True if Disk 2 transcoded MP4 exists and is non-trivial."""
+def disk2_video_path(disk2: Path, item_id: str) -> Path:
+    """Сжатая копия на Диске 2: {Номер_ПУ}/{Номер_ПУ}.mkv."""
+    return Path(disk2) / item_id / f"{item_id}.mkv"
+
+
+def disk2_report_path(mkv_path: Path) -> Path:
+    return mkv_path.parent / "проверка.json"
+
+
+def is_disk2_ready(mkv_path: Path) -> bool:
+    """Копия готова, только если она есть и скрипт сжатия записал, что все проверки пройдены."""
     try:
-        return mp4_path.is_file() and mp4_path.stat().st_size > 1024
-    except OSError:
+        if not mkv_path.is_file() or mkv_path.stat().st_size <= 1024:
+            return False
+        report = json.loads(disk2_report_path(mkv_path).read_text(encoding="utf-8"))
+        return isinstance(report, dict) and report.get("готово") is True
+    except (OSError, ValueError):
         return False
 
 
@@ -64,6 +76,26 @@ def is_disk3_ready(stills_dir: Path) -> bool:
     return False
 
 
+# Здесь лежат точки монтирования: если диска нет, папку вместо него создавать нельзя
+_MOUNT_PARENTS = {"/", "/Volumes", "/Users", "/mnt", "/media", "/run/media", "/host_drives"}
+
+
+def disk3_state(settings: AppSettings) -> tuple[Optional[Path], str]:
+    """Диск 3 необязателен. Вернуть (путь, "ok"), (None, "off") — не выбран, (None, "missing") — выбран, но не подключён."""
+    raw = normalize_runtime_path(settings.disk3_path)
+    if not raw:
+        return None, "off"
+    path = Path(raw).expanduser()
+    if path.is_dir():
+        return path, "ok"
+    probe = path
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    if not probe.is_dir() or str(probe) in _MOUNT_PARENTS:
+        return None, "missing"
+    return path, "ok"
+
+
 def is_legacy_chunked_disk3(stills_dir: Path) -> bool:
     """Return True if stills_dir contains legacy chunk-* subfolders or root job.json."""
     if not stills_dir.is_dir():
@@ -76,7 +108,7 @@ def is_legacy_chunked_disk3(stills_dir: Path) -> bool:
 
 
 def check_item_disk_state(item_id: str, settings: Optional[AppSettings]) -> dict[str, bool]:
-    """Check whether Disk 1 source, Disk 2 MP4, and Disk 3 stills already exist."""
+    """Check whether Disk 1 source, Disk 2 MKV, and Disk 3 stills already exist."""
     if not settings:
         return {"disk1": False, "disk2": False, "disk3": False, "completed": False}
 
@@ -95,7 +127,7 @@ def check_item_disk_state(item_id: str, settings: Optional[AppSettings]) -> dict
                     continue
 
     d2_str = normalize_runtime_path(settings.disk2_path)
-    has_d2 = is_disk2_ready(Path(d2_str) / f"{item_id}.mp4") if d2_str else False
+    has_d2 = is_disk2_ready(disk2_video_path(Path(d2_str), item_id)) if d2_str else False
 
     d3_str = normalize_runtime_path(settings.disk3_path)
     has_d3 = is_disk3_ready(Path(d3_str) / item_id) if d3_str else False
@@ -104,5 +136,5 @@ def check_item_disk_state(item_id: str, settings: Optional[AppSettings]) -> dict
         "disk1": has_d1,
         "disk2": has_d2,
         "disk3": has_d3,
-        "completed": has_d2 and has_d3,
+        "completed": has_d2 and (has_d3 or not d3_str),
     }
