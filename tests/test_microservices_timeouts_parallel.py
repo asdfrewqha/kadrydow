@@ -327,6 +327,7 @@ def test_parallel_downloads_and_timeout_isolation(tmp_path: Path, monkeypatch: p
         )
 
     def _fake_transcode(source, dest_mp4, resolver, settings, progress_cb=None, cancel_event=None, source_info=None):
+        dest_mp4.parent.mkdir(parents=True, exist_ok=True)
         dest_mp4.write_bytes(b"1" * 4096)
         return _fake_probe(dest_mp4, resolver)
 

@@ -21,6 +21,7 @@ PIPELINE_ROOT = Path(__file__).resolve().parent.parent
 if str(PIPELINE_ROOT) not in sys.path:
     sys.path.insert(0, str(PIPELINE_ROOT))
 
+from app.media.disk_state import disk2_video_path
 from app.config import BinaryResolver
 from app.db import PipelineDB
 from app.media.probe import probe_media
@@ -60,7 +61,7 @@ def _gen(cmd: list[str], resolver: BinaryResolver) -> None:
                 "-f", "vob",
             ],
             True,
-            (854, 480),
+            (852, 480),
             (854, 480),
         ),
         (
@@ -76,7 +77,7 @@ def _gen(cmd: list[str], resolver: BinaryResolver) -> None:
                 "-f", "mpegts",
             ],
             True,
-            (640, 480),
+            (768, 576),
             (768, 576),
         ),
         (
@@ -89,7 +90,7 @@ def _gen(cmd: list[str], resolver: BinaryResolver) -> None:
                 "-c:a", "libmp3lame", "-b:a", "128k",
             ],
             True,
-            (854, 480),
+            (640, 360),
             (640, 360),
         ),
         (
@@ -102,7 +103,7 @@ def _gen(cmd: list[str], resolver: BinaryResolver) -> None:
                 "-c:a", "pcm_s16le",
             ],
             True,
-            (1152, 480),
+            (854, 356),
             (1920, 800),
         ),
         (
@@ -115,7 +116,7 @@ def _gen(cmd: list[str], resolver: BinaryResolver) -> None:
                 "-c:a", "libopus", "-b:a", "64k",
             ],
             True,
-            (854, 480),
+            (640, 360),
             (640, 360),
         ),
         (
@@ -165,6 +166,8 @@ def test_cinema_format_matrix_end_to_end(
     _gen([str(ff), "-hide_banner", "-y", *ff_args, str(src)], resolver)
     assert src.is_file() and src.stat().st_size > 1024
 
+    src_info = probe_media(src, resolver, sample_color_frames=False)
+
     settings = AppSettings(
         disk1_path=str(d1),
         disk2_path=str(d2),
@@ -194,12 +197,12 @@ def test_cinema_format_matrix_end_to_end(
     assert res.stage == "completed", f"{case_id} failed: {res.error}"
     assert not src.exists(), f"{case_id} Disk 1 source was not deleted"
 
-    # Disk 2 verification (exact square-pixel 480p + audio rules)
-    out_d2 = d2 / f"{item_id}.mp4"
+    # Disk 2 verification (ширина до 854 без увеличения, квадратный пиксель, звук)
+    out_d2 = disk2_video_path(d2, item_id)
     d2_info = probe_media(out_d2, resolver, sample_color_frames=False)
     assert (d2_info.width, d2_info.height) == d2_size, f"{case_id} Disk 2 size {(d2_info.width, d2_info.height)} != {d2_size}"
     assert d2_info.sar in ("1:1", "0:1", "")
-    assert abs(d2_info.fps - 8.0) < 0.5
+    assert abs(d2_info.fps - src_info.fps) < 0.5, "Частота кадров должна остаться родной"
     if expect_audio:
         assert d2_info.best_audio_index is not None
         assert d2_info.best_audio_codec == "aac"
